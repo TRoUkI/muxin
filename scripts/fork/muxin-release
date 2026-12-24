@@ -1,0 +1,185 @@
+#!/bin/sh
+# Makes a release of the fork, on an Apple silicon Mac: builds the agents and
+# the Mac app here, has a Linux computer build the Linux app around those same
+# agents, and, once you say so, puts the files in a release on GitHub. GitHub
+# only stores them.
+#
+#   scripts/fork/muxin-release 0.20.4-fork.1              build, then ask
+#   scripts/fork/muxin-release 0.20.4-fork.1 --publish    publish what was built
+#   ... --skip-tests                                      build without the tests
+#
+# The agents are built once, on purpose: Muxin replaces any agent that isn't
+# byte for byte its own, so every app must carry the same ones.
+#
+# Settings, outside the repository (it's public), in
+# ~/.config/muxin-fork/release.conf:
+#   BOX=user@host              the Linux computer, reached with an ssh key
+#   BOX_RUST=/path/to/.rust    its folder with cargo/ and rustup/ (optional)
+#   SIGN_IDENTITY=<40 hex>     the signing certificate's fingerprint
+set -eu
+
+cd "$(dirname "$0")/../.."
+repo=TRoUkI/muxin
+upstream=${MUXIN_RELEASE_UPSTREAM:-https://github.com/LumaryLabsLLC/muxin.git}
+push_to=${MUXIN_RELEASE_PUSH_TO:-https://github.com/$repo.git}
+targets="aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu aarch64-pc-windows-gnullvm"
+
+die() { echo "error: $*" >&2; exit 1; }
+say() { echo "▸ $*"; }
+usage="usage: scripts/fork/muxin-release <version>-fork.<n> [--publish] [--skip-tests]"
+
+version=${1:?$usage}
+shift
+publish_only=
+skip_tests=
+for arg in "$@"; do
+    case $arg in
+        --publish) publish_only=1 ;;
+        --skip-tests) skip_tests=1 ;;
+        *) echo "$usage" >&2; exit 2 ;;
+    esac
+done
+echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-fork\.[1-9][0-9]*$' || { echo "$usage" >&2; exit 2; }
+out=dist/fork/$version
+mac=Muxin-$version-macos-arm64.zip
+linux=Muxin-$version-linux-x86_64.tar.gz
+
+cargo_version() { sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1; }
+checksums() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+
+publish() {
+    [ -f "$out/commit" ] || die "$version isn't built here yet: run this without --publish"
+    (cd "$out" && checksums "$mac" "$linux" muxin-update | cmp -s - SHA256SUMS.txt) || die "the files in $out changed since they were built"
+    commit=$(cat "$out/commit")
+    gh auth status >/dev/null 2>&1 || die "the GitHub CLI isn't signed in: run gh auth login"
+    state=$(gh release view "$version" -R "$repo" --json isDraft -q .isDraft 2>/dev/null) || state=none
+    [ "$state" != false ] || die "$version is already published: use the next number"
+
+    # Never forced: if GitHub's branch has commits this one doesn't, it stops here.
+    say "pushing the code to the fork branch"
+    git push "$push_to" "$commit:refs/heads/fork"
+    say "uploading"
+    if [ "$state" = none ]; then
+        gh release create "$version" -R "$repo" --draft --target "$commit" --title "Muxin $version" \
+            --notes "Built from $commit. Install it with muxin-update."
+    else
+        # A draft from a try that stopped halfway.
+        gh release edit "$version" -R "$repo" --draft --target "$commit"
+    fi
+    gh release upload "$version" -R "$repo" --clobber "$out/$mac" "$out/$linux" "$out/muxin-update" "$out/SHA256SUMS.txt"
+    # Computers see it only from here on, with every file there.
+    there=$(gh release view "$version" -R "$repo" --json assets -q '.assets[].name')
+    for f in "$mac" "$linux" muxin-update SHA256SUMS.txt; do
+        echo "$there" | grep -Fxq "$f" || die "$f isn't in the draft on GitHub. Run it again with --publish"
+    done
+    gh release edit "$version" -R "$repo" --draft=false --latest
+    say "published: run muxin-update on each computer"
+}
+
+if [ -n "$publish_only" ]; then
+    publish
+    exit 0
+fi
+
+# Everything that can be missing, before anything is built or changed.
+[ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || die "this runs on an Apple silicon Mac: the Mac app can't be built elsewhere"
+conf=${XDG_CONFIG_HOME:-$HOME/.config}/muxin-fork/release.conf
+[ -f "$conf" ] || die "no $conf (this script's first lines say what goes in it)"
+BOX='' BOX_RUST='' SIGN_IDENTITY=''
+# shellcheck disable=SC1090
+. "$conf"
+[ -n "$BOX" ] || die "BOX isn't set in $conf"
+echo "$SIGN_IDENTITY" | grep -Eq '^[0-9A-Fa-f]{40}$' || die "SIGN_IDENTITY in $conf isn't a certificate's 40-character fingerprint"
+fingerprint=$(echo "$SIGN_IDENTITY" | tr 'A-F' 'a-f')
+[ "$(git branch --show-current)" = fork ] || die "releases are made from the fork branch"
+[ -z "$(git status --porcelain)" ] || die "commit your changes first"
+for tool in cargo rustup zig cargo-zigbuild codesign security ssh; do
+    command -v "$tool" >/dev/null || die "$tool isn't installed"
+done
+have=$(rustup target list --installed)
+for t in $targets; do
+    echo "$have" | grep -Fxq "$t" || die "Rust can't build for $t yet: rustup target add $t"
+done
+security find-identity -p codesigning | tr 'A-F' 'a-f' | grep -Fq "$fingerprint" || die "the signing certificate isn't in this Mac's keychain"
+ssh -o BatchMode=yes -o ConnectTimeout=10 "$BOX" true || die "can't log in to $BOX with an ssh key"
+
+# The numbers are the upstream release that was merged.
+base=${version%-fork.*}
+current=$(cargo_version)
+[ "${current%-fork.*}" = "$base" ] || die "the code here is Muxin ${current%-fork.*}, not $base"
+newest=$(git ls-remote --tags --refs "$upstream" 'v*' | sed 's#.*refs/tags/v##' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -t . -k1,1n -k2,2n -k3,3n | tail -n 1) || newest=
+if [ -z "$newest" ]; then
+    echo "note: couldn't ask whether upstream has a newer release" >&2
+elif [ "$newest" != "$base" ]; then
+    echo "note: upstream is at $newest, this is $base. To merge it first, stop now (Ctrl-C)" >&2
+fi
+
+if [ "$current" != "$version" ]; then
+    # The first `version =` is the package's own.
+    awk -v v="$version" '!done && /^version = "/ { $0 = "version = \"" v "\""; done = 1 } { print }' Cargo.toml > Cargo.toml.new
+    mv Cargo.toml.new Cargo.toml
+    cargo update --workspace --quiet
+    git add Cargo.toml Cargo.lock
+    git commit --quiet -m "Muxin $version"
+    say "version $current → $version"
+fi
+commit=$(git rev-parse HEAD)
+rm -rf "$out"
+mkdir -p "$out"
+
+if [ -z "$skip_tests" ]; then
+    say "testing"
+    cargo test --workspace --locked --quiet
+fi
+
+say "building the agents and the Mac app"
+rm -rf dist/agents
+MUXEN_SIGN_IDENTITY=$SIGN_IDENTITY scripts/bundle-macos.sh
+# The bundle script only warns when signing fails, and the app would lose its
+# permissions with every update.
+signed() {
+    codesign --verify --strict "$1" || die "$1's signature is damaged"
+    codesign -d -r- "$1" 2>&1 | tr 'A-F' 'a-f' | grep -Fq "$fingerprint" || die "$1 isn't signed with your certificate"
+}
+signed dist/Muxin.app
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+tar -xf dist/agents/muxen-agent-darwin-aarch64.app.tar -C "$work"
+signed "$work/Muxin Agent.app"
+ditto -c -k --keepParent dist/Muxin.app "$out/$mac"
+
+# The same commit and the agents built here. `tar -m`: files get the time they
+# arrive, or cargo could take older code's build for this one's. Its target/
+# stays, so the next build is quicker.
+say "building the Linux app on $BOX"
+ssh "$BOX" 'mkdir -p ~/muxin-build && cd ~/muxin-build && find . -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +'
+git archive --format=tar "$commit" | ssh "$BOX" 'tar -xmf - -C ~/muxin-build'
+COPYFILE_DISABLE=1 tar -cf - dist/agents | ssh "$BOX" 'tar -xf - -C ~/muxin-build'
+ssh "$BOX" "rust='$BOX_RUST'"'
+    if [ -n "$rust" ]; then export CARGO_HOME="$rust/cargo" RUSTUP_HOME="$rust/rustup" PATH="$rust/cargo/bin:$PATH"; fi
+    unset CARGO_TARGET_DIR
+    cd ~/muxin-build && chmod +x dist/agents/* && scripts/package-linux.sh --skip-agents' || die "the Linux app didn't build on $BOX"
+ssh "$BOX" "cat ~/muxin-build/dist/$linux" > "$out/$linux"
+
+# What this all rests on: both apps carry the very same agents.
+mkdir "$work/linux"
+tar -xzf "$out/$linux" -C "$work/linux"
+for f in dist/agents/muxen-agent-*; do
+    n=$(basename "$f")
+    cmp -s "$f" "$work/linux/Muxin/agents/$n" || die "the Linux app has another $n than the Mac app"
+    cmp -s "$f" "dist/Muxin.app/Contents/Resources/agents/$n" || die "the Mac app has another $n than was built"
+done
+
+cp scripts/fork/muxin-update "$out/muxin-update"
+(cd "$out" && checksums "$mac" "$linux" muxin-update > SHA256SUMS.txt)
+echo "$commit" > "$out/commit"
+say "built in $out"
+
+if [ -t 0 ]; then
+    printf 'Publish %s? The code and the files become public. [y/N] ' "$version"
+    read -r answer
+    case $answer in
+        y | Y | yes) publish; exit 0 ;;
+    esac
+fi
+echo "Not published. When you want to: scripts/fork/muxin-release $version --publish"

@@ -1,0 +1,268 @@
+#!/bin/sh
+# Installs the newest Muxin from the fork's releases on this computer (Apple
+# silicon Macs, and Linux on x86_64). Sessions keep running: they live in
+# Muxin's agent, not in the app.
+#
+#   muxin-update              the newest version
+#   muxin-update <version>    that one (0.20.4-fork.1)
+#   muxin-update --back       the version before the last change
+#   muxin-update --check      only say what's installed and what's newest
+#   muxin-update --official   back to the official Muxin
+#
+# The last three versions are kept in ~/.local/share/muxin-fork, so --back
+# needs no network. Nothing is changed before the download is checked and
+# Muxin has quit.
+set -eu
+
+fork=TRoUkI/muxin
+official=LumaryLabsLLC/muxin
+# For the tests: other places to ask, and to install to.
+api=${MUXIN_UPDATE_API:-https://api.github.com/repos}
+web=${MUXIN_UPDATE_WEB:-https://github.com}
+apps=${MUXIN_UPDATE_APPS:-/Applications}
+brews=${MUXIN_UPDATE_BREWS:-/opt/homebrew /usr/local /home/linuxbrew/.linuxbrew}
+
+data=${XDG_DATA_HOME:-$HOME/.local/share}
+store=$data/muxin-fork
+bin=$HOME/.local/bin
+
+die() { echo "error: $*" >&2; exit 1; }
+say() { echo "▸ $*"; }
+
+work=
+undo=
+cleanup() {
+    code=$?
+    trap - EXIT INT TERM
+    # Stopped halfway through swapping the Mac app: the old one goes back.
+    if [ -n "$undo" ] && [ -d "$undo" ]; then
+        rm -rf "${apps:?}/Muxin.app"
+        mv "$undo" "$apps/Muxin.app" && echo "The Muxin that was here is back." >&2
+    fi
+    [ -z "$work" ] || rm -rf "$work"
+    exit "$code"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64) os=mac app=$apps/Muxin.app program=$apps/Muxin.app/Contents/MacOS/muxin ;;
+    Linux-x86_64) os=linux app=$data/muxin-app program=$data/muxin-app/muxin ;;
+    *) die "there are no builds of the fork for $(uname -s) on $(uname -m)" ;;
+esac
+
+is_fork() { echo "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-fork\.[0-9]+$'; }
+is_version() { echo "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-fork\.[0-9]+)?$'; }
+
+# The installed version ("0.20.4"), or nothing.
+installed() { [ -x "$program" ] && "$program" --version 2>/dev/null | awk 'NR == 1 { print $2 }' || true; }
+
+# The newest release's version, without a "v".
+newest() { # <owner/repo>
+    answer=$(curl -fsSL --retry 2 --max-time 30 "$api/$1/releases/latest") || die "couldn't get $1's newest release from GitHub"
+    tag=$(printf '%s\n' "$answer" | tr ',' '\n' | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
+    tag=${tag#v}
+    is_version "$tag" || die "GitHub's answer has no version in it"
+    echo "$tag"
+}
+
+checksum() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | awk '{ print $1 }'; }
+
+# Whether <folder>/<name> is there and matches the folder's SHA256SUMS.txt.
+good() { # <folder> <name>
+    [ -f "$1/$2" ] && [ -f "$1/SHA256SUMS.txt" ] || return 1
+    want=$(awk -v f="$2" '$2 == f || $2 == "*" f { print $1 }' "$1/SHA256SUMS.txt")
+    [ -n "$want" ] && [ "$(checksum "$1/$2")" = "$want" ]
+}
+
+file_of() { if [ "$os" = mac ]; then echo "Muxin-$1-macos-arm64.zip"; else echo "Muxin-$1-linux-x86_64.tar.gz"; fi; }
+
+# Downloads a release into <folder>, and only leaves files that match.
+download() { # <owner/repo> <tag> <version> <folder>
+    name=$(file_of "$3")
+    say "downloading Muxin $3"
+    mkdir -p "$4"
+    for f in SHA256SUMS.txt "$name"; do
+        curl -fL --retry 2 --progress-bar -o "$4/$f.part" "$web/$1/releases/download/$2/$f" || { rm -f "$4/$f.part"; die "couldn't download $f"; }
+        mv -f "$4/$f.part" "$4/$f"
+    done
+    good "$4" "$name" || { rm -f "$4/$name"; die "$name doesn't match its checksum, so nothing was changed"; }
+}
+
+# Homebrew's copy would be put back by `brew upgrade`, over this one.
+no_homebrew() {
+    for b in $brews; do
+        [ ! -d "$b/Caskroom/muxin" ] || die "Homebrew installed the Muxin here. Take it out first (settings and sessions stay):
+    brew uninstall --cask muxin
+Never add --zap: that deletes ~/.muxen, with your saved sessions."
+    done
+}
+
+# Asks the app to quit and waits until it has. Sets `was_running`.
+was_running=
+quit_app() {
+    [ -x "$program" ] || return 0
+    tries=0
+    while :; do
+        out=$("$program" quit 2>&1) || true
+        case $out in *"isn't running"*) return 0 ;; esac
+        was_running=1
+        tries=$((tries + 1))
+        [ "$tries" -le 15 ] || die "Muxin didn't quit, so nothing was changed. Quit it, then run this again. It said: $out"
+        sleep 1
+    done
+}
+
+open_app() {
+    [ -n "$was_running" ] || { echo "Open Muxin to finish: it then updates its agent on your machines."; return 0; }
+    if [ "$os" = mac ]; then
+        open "$app"
+    elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+        # In a session of its own, so it outlives this terminal.
+        setsid "$program" >/dev/null 2>&1 </dev/null &
+    else
+        echo "There's no screen in this terminal: open Muxin from its app menu."
+    fi
+}
+
+# Puts a downloaded file in place of the app.
+put() { # <file> <version>
+    work=$(mktemp -d)
+    if [ "$os" = mac ]; then
+        # Unpacked beside the app, so the swap itself is only two renames.
+        [ -w "$apps" ] || die "you can't write to $apps with this account"
+        rm -rf "$work"
+        work=$apps/.muxin-update.$$
+        mkdir "$work"
+        ditto -x -k "$1" "$work"
+        new=$work/Muxin.app
+        codesign --verify --strict "$new" || die "the new app's signature is damaged, so nothing was changed"
+        try=$new/Contents/MacOS/muxin
+    else
+        tar -xzf "$1" -C "$work"
+        new=$work/Muxin
+        try=$new/muxin
+    fi
+    # It has to start here before the old one goes.
+    got=$("$try" --version 2>/dev/null | awk 'NR == 1 { print $2 }') || true
+    [ "$got" = "$2" ] || die "the new Muxin doesn't start here (it said \"$got\", not $2), so nothing was changed"
+    quit_app
+    if [ "$os" = mac ]; then
+        if [ -d "$app" ]; then
+            undo=$work/old.app
+            mv "$app" "$undo"
+        fi
+        mv "$new" "$app"
+        undo=
+        link muxin
+        link muxen
+    else
+        sh "$new/install.sh" >/dev/null || die "installing failed halfway. Run muxin-update --back, or muxin-update again"
+    fi
+    rm -rf "$work"
+    work=
+}
+
+# The command in ~/.local/bin, unless something of the user's own has the name.
+link() {
+    mkdir -p "$bin"
+    case "$(readlink "$bin/$1" 2>/dev/null)" in
+        */muxin | */muxen) ln -sfn "$program" "$bin/$1" ;;
+        "") [ -e "$bin/$1" ] || ln -s "$program" "$bin/$1" ;;
+    esac
+}
+
+# Keeps the three versions installed last, and always the one here and the
+# one before. A download that never got installed doesn't count, and goes.
+prune() {
+    n=0
+    # Folder names are versions: no spaces.
+    # shellcheck disable=SC2012
+    ls -1t "$store" 2>/dev/null | while read -r v; do
+        is_fork "$v" || continue
+        [ ! -f "$store/$v/installed" ] || n=$((n + 1))
+        [ "$n" -gt 3 ] || [ ! -f "$store/$v/installed" ] || continue
+        [ "$v" = "$(installed)" ] || [ "$v" = "$(cat "$store/previous" 2>/dev/null)" ] || rm -rf "${store:?}/$v"
+    done
+}
+
+# This script comes with each release too.
+update_self() { # <folder>
+    [ -f "$bin/muxin-update" ] && [ ! -L "$bin/muxin-update" ] || return 0
+    curl -fsSL --retry 2 --max-time 30 -o "$1/muxin-update" "$web/$fork/releases/download/$2/muxin-update" 2>/dev/null || return 0
+    good "$1" muxin-update && ! cmp -s "$1/muxin-update" "$bin/muxin-update" || return 0
+    # Replaced in one step: the shell goes on reading the old file.
+    cp "$1/muxin-update" "$bin/muxin-update.new" && chmod 755 "$bin/muxin-update.new" && mv -f "$bin/muxin-update.new" "$bin/muxin-update"
+}
+
+# Installs a version of the fork, from the kept ones or from GitHub.
+switch_to() { # <version>
+    now=$(installed)
+    [ "$now" != "$1" ] || { echo "Muxin $1 is already installed."; return 0; }
+    no_homebrew
+    good "$store/$1" "$(file_of "$1")" || download "$fork" "$1" "$1" "$store/$1"
+    put "$store/$1/$(file_of "$1")" "$1"
+    if is_fork "${now:-none}"; then echo "$now" > "$store/previous"; else rm -f "$store/previous"; fi
+    touch "$store/$1/installed" "$store/$1"
+    prune
+    say "Muxin ${now:-(none)} → $1"
+    open_app
+    echo "Update your other computers too: Muxin puts its own agent on every machine it opens, even over a newer one."
+}
+
+to_official() {
+    now=$(installed)
+    ! is_version "${now:-none}" || is_fork "$now" || { echo "The official Muxin $now is already installed."; return 0; }
+    if [ "$os" = mac ]; then
+        command -v brew >/dev/null || die "Homebrew isn't here. Get the official app from $web/$official/releases/latest"
+        quit_app
+        # Homebrew doesn't install over an app that's there.
+        if [ -d "$app" ]; then
+            work=$apps/.muxin-update.$$
+            mkdir "$work"
+            undo=$work/old.app
+            mv "$app" "$undo"
+        fi
+        for name in muxin muxen; do
+            [ "$(readlink "$bin/$name" 2>/dev/null)" != "$program" ] || rm -f "$bin/$name"
+        done
+        brew install --cask lumarylabsllc/tap/muxin || { link muxin; link muxen; die "Homebrew couldn't install it"; }
+        undo=
+    else
+        v=$(newest "$official")
+        work2=$(mktemp -d)
+        download "$official" "v$v" "$v" "$work2"
+        put "$work2/$(file_of "$v")" "$v"
+        rm -rf "$work2"
+    fi
+    if is_fork "${now:-none}"; then mkdir -p "$store" && echo "$now" > "$store/previous"; fi
+    say "the official Muxin is installed"
+    open_app
+    echo "On a Mac it asks for Screen Recording and Accessibility again. Your other computers should run the official one too."
+}
+
+case "${1:-}" in
+    "")
+        v=$(newest "$fork")
+        is_fork "$v" || die "the fork's newest release ($v) isn't one of its own versions"
+        switch_to "$v"
+        [ ! -d "$store/$v" ] || update_self "$store/$v" "$v"
+        ;;
+    --back)
+        v=$(cat "$store/previous" 2>/dev/null) || v=
+        [ -n "$v" ] || die "there's no earlier version of the fork to go back to. For the official one: muxin-update --official"
+        switch_to "$v"
+        ;;
+    --check)
+        now=$(installed)
+        v=$(newest "$fork")
+        echo "Installed: ${now:-nothing}"
+        echo "Newest:    $v"
+        ;;
+    --official) to_official ;;
+    -h | --help) sed -n '2,/^set -eu/p' "$0" | sed '$d; s/^# \{0,1\}//' ;;
+    *)
+        is_fork "${1#v}" || { echo "usage: muxin-update [<version> | --back | --check | --official]" >&2; exit 2; }
+        switch_to "${1#v}"
+        ;;
+esac
