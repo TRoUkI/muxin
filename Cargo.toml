@@ -1,6 +1,6 @@
 [package]
 name = "muxin"
-version = "0.20.4"
+version = "0.20.7"
 edition = "2024"
 description = "All your machines, one app. For you and your AI agents."
 license = "Apache-2.0"
@@ -95,13 +95,13 @@ libc = "0.2"
 # an iPad adding a machine. Exact versions: russh pins release candidates.
 # The agent builds ship gzipped in the iPad app (sessions/agent.rs).
 [target.'cfg(target_os = "ios")'.dependencies]
-russh = { version = "=0.65.0", default-features = false, features = ["ring", "rsa"] }
+russh = { version = "=0.65.4", default-features = false, features = ["ring", "rsa"] }
 russh-sftp = "=3.0.1"
 flate2 = "1"
 
 # The ssh client's tests run here, against a server of russh's own.
 [dev-dependencies]
-russh = { version = "=0.65.0", default-features = false, features = ["ring", "rsa"] }
+russh = { version = "=0.65.4", default-features = false, features = ["ring", "rsa"] }
 russh-sftp = "=3.0.1"
 
 # The icon and name in the Windows executable (build.rs).
