@@ -1,16 +1,19 @@
-//! What a click in a terminal opens: the web links in its text. The one under
-//! the pointer is underlined; a click opens it, even where the program takes
-//! the mouse. Shift leaves the text to select, as for the rest of the mouse,
-//! and so does a drag that starts on a link.
+//! What a click in a terminal opens: the web links in its text, and the names
+//! of files (see paths.rs). The one under the pointer is underlined; a click
+//! opens it, even where the program takes the mouse. A drag that starts on a
+//! link selects text, one on a file takes the file along. Shift leaves the
+//! text to select, as for the rest of the mouse.
 
 use std::ops::Range;
 
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
-use gpui::{Context, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, SharedString};
+use gpui::{Context, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, SharedString, StatefulInteractiveElement, WeakEntity, prelude::*};
 
+use super::paths::file_at;
 use super::{TerminalEvent, TerminalView};
+use crate::ui::file_panel::DraggedFile;
 
 /// Rows looked at above and below the pointer's, for a link over several.
 const AROUND: usize = 12;
@@ -67,7 +70,7 @@ fn scheme(text: &str) -> Option<&'static str> {
 
 /// A web address as the browser is given it: a name to go to, and only
 /// characters a link has (others as %XX). None: not one to open.
-fn openable(url: &str) -> Option<String> {
+pub fn openable(url: &str) -> Option<String> {
     let s = scheme(url)?;
     let after = &url[s.len()..];
     let host = &after[..after.find(['/', '?', '#']).unwrap_or(after.len())];
@@ -87,8 +90,8 @@ fn openable(url: &str) -> Option<String> {
 
 /// A row of a terminal's text.
 #[derive(Default)]
-struct Row {
-    chars: Vec<char>,
+pub(super) struct Row {
+    pub chars: Vec<char>,
     /// The address a program gave a cell's text (OSC 8), if any.
     links: Vec<Option<String>>,
     /// The terminal broke the line here: it goes on in the next row.
@@ -99,6 +102,8 @@ struct Row {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Hit {
     pub url: String,
+    /// `url` is a file's path on the session's machine.
+    pub file: bool,
     /// Columns, by row (from the first one looked at).
     pub spans: Vec<(usize, Range<usize>)>,
     /// Its text doesn't show the whole address in one piece: said in a tooltip.
@@ -148,7 +153,7 @@ fn broken_link(row: &Row, next: &Row, inside: bool) -> bool {
     !word.contains("://") && word.contains(|c: char| c.is_ascii_digit() || "/?=&%#_-.~+".contains(c))
 }
 
-fn indent(row: &Row) -> usize {
+pub(super) fn indent(row: &Row) -> usize {
     row.chars.iter().position(|c| *c != ' ').unwrap_or(row.chars.len())
 }
 
@@ -210,7 +215,7 @@ fn link_at(rows: &[Row], row: usize, col: usize) -> Option<Hit> {
                     _ => spans.push((*r, *c..c + 1)),
                 }
             }
-            return Some(Hit { url: openable(&url)?, say: spans.len() > 1, spans });
+            return Some(Hit { url: openable(&url)?, file: false, say: spans.len() > 1, spans });
         }
         i += whole.max(1);
     }
@@ -238,7 +243,7 @@ fn program_link(rows: &[Row], row: usize, col: usize, url: String) -> Hit {
         spans.push((r + 1, run(r + 1, near)));
     }
     let text: String = spans.iter().flat_map(|(r, cols)| rows[*r].chars[cols.clone()].iter()).collect();
-    Hit { say: spans.len() > 1 || text != url, url, spans }
+    Hit { say: spans.len() > 1 || text != url, url, file: false, spans }
 }
 
 /// The pointer in a terminal, and what a click there opens.
@@ -249,6 +254,8 @@ pub(super) struct Aim {
     hit: Option<Hit>,
     /// Pressed on it, not let go yet.
     pressed: Option<(MouseDownEvent, Hit)>,
+    /// The file dragged off it last: gone once that drag has ended.
+    dragged: Option<WeakEntity<DraggedFile>>,
 }
 
 impl Aim {
@@ -264,6 +271,11 @@ impl Aim {
     /// The whole address, when the text doesn't show it.
     pub(super) fn tip(&self) -> Option<SharedString> {
         self.hit.as_ref().filter(|h| h.say).map(|h| h.url.clone().into())
+    }
+
+    /// The file a drag from here takes along.
+    pub(super) fn file(&self) -> Option<String> {
+        self.hit.as_ref().filter(|h| h.file).map(|h| h.url.clone())
     }
 }
 
@@ -289,10 +301,16 @@ impl TerminalView {
                 })
                 .collect()
         };
-        let mut hit = link_at(&rows, row - first, col)?;
+        let at = row - first;
+        let mut hit = link_at(&rows, at, col).or_else(|| {
+            let files = self.files.as_ref()?();
+            let (path, spans) = file_at(&rows, at, col, &files)?;
+            let shown: String = spans.iter().flat_map(|(r, cols)| rows[*r].chars[cols.clone()].iter()).collect();
+            Some(Hit { say: shown != path, url: path, file: true, spans })
+        })?;
         hit.spans.iter_mut().for_each(|(r, _)| *r += first);
         // Someone else's session: its localhost is a machine that isn't ours to reach.
-        (!self.guest || LocalUrl::parse(&hit.url).is_none()).then_some(hit)
+        (!self.guest || !hit.file && LocalUrl::parse(&hit.url).is_none()).then_some(hit)
     }
 
     /// Follows the pointer (None: it left).
@@ -323,7 +341,7 @@ impl TerminalView {
 
     /// The press that was on a link, when the pointer has moved off its cell.
     pub(super) fn leave_target(&mut self, cell: (usize, usize)) -> Option<MouseDownEvent> {
-        let (down, _) = self.aim.pressed.as_ref()?;
+        let (down, _) = self.aim.pressed.as_ref().filter(|(_, hit)| !hit.file)?;
         if self.cell(down.position).is_some_and(|(col, row, _)| (col, row) == cell) {
             return None;
         }
@@ -336,22 +354,44 @@ impl TerminalView {
         let now = self.cell(e.position).and_then(|(col, row, _)| self.target_at((col, row)));
         if now.is_some_and(|hit| hit.url == pressed.url) {
             match LocalUrl::parse(&pressed.url) {
+                _ if pressed.file => cx.emit(TerminalEvent::File(pressed.url)),
                 Some(local) => cx.emit(TerminalEvent::Local(local)),
                 None => cx.open_url(&pressed.url),
             }
         }
         true
     }
+
+    /// Whether what's being dragged is a file from here.
+    pub fn file_dragged(&self) -> bool {
+        self.aim.dragged.as_ref().is_some_and(|d| d.upgrade().is_some())
+    }
+
+    /// Lets the file under the pointer be dragged off.
+    pub(super) fn drag_files<E: StatefulInteractiveElement>(&self, el: E, cx: &mut Context<Self>) -> E {
+        let Some(path) = self.aim.file() else { return el };
+        let me = cx.weak_entity();
+        el.on_drag(DraggedFile { path, from: cx.entity_id() }, move |file, _, _, cx| {
+            let file = file.clone();
+            let shown = cx.new(|_| file);
+            let _ = me.update(cx, |this, cx| {
+                this.aim.dragged = Some(shown.downgrade());
+                this.aim.pressed = None;
+                cx.notify();
+            });
+            shown
+        })
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const WIDE: usize = 60;
 
     /// Rows as wide as the terminal; "↩" at the end: the terminal broke the line there.
-    fn rows(width: usize, lines: &[&str]) -> Vec<Row> {
+    pub fn rows(width: usize, lines: &[&str]) -> Vec<Row> {
         lines
             .iter()
             .map(|l| {

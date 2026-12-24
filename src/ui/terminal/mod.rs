@@ -7,6 +7,7 @@ mod boxdraw;
 mod colors;
 pub(super) mod ime;
 pub(super) mod keys;
+mod paths;
 mod render;
 mod targets;
 
@@ -85,7 +86,8 @@ pub fn font_family(window: &Window) -> gpui::SharedString {
 }
 
 pub use render::{DEFAULT_FONT, monospace_families, set_font};
-pub use targets::LocalUrl;
+pub use paths::{Files, tidy};
+pub use targets::{LocalUrl, openable as web_address};
 
 /// Hands terminal events from the PTY thread to the view.
 #[derive(Clone)]
@@ -223,6 +225,8 @@ pub enum TerminalEvent {
     Peek(String),
     /// A link to a server on its machine was clicked. (Others open by themselves.)
     Local(LocalUrl),
+    /// A file's name was clicked: its path on the session's machine.
+    File(String),
 }
 
 /// A session's full id from an id or name in a terminal's text, when it's one Muxin knows.
@@ -244,6 +248,8 @@ pub struct TerminalView {
     on_link: bool,
     /// What a click opens (see targets.rs).
     aim: targets::Aim,
+    /// The files its text can name (`set_files`). None: their names open nothing.
+    files: Option<Arc<dyn Fn() -> Arc<Files> + Send + Sync>>,
     /// Which session ids in its text are links: the full id of a session
     /// Muxin knows by that id or name (`set_sessions`). None: no links.
     sessions: Option<SessionLookup>,
@@ -480,6 +486,7 @@ impl TerminalView {
             scroll_rest: 0.,
             on_link: false,
             aim: Default::default(),
+            files: None,
             sessions: None,
             cursor_on: true,
             typed_at: Instant::now(),
@@ -685,6 +692,11 @@ impl TerminalView {
         self.sessions = Some(lookup);
     }
 
+    /// Names of files in its text open them.
+    pub fn set_files(&mut self, files: Arc<dyn Fn() -> Arc<Files> + Send + Sync>) {
+        self.files = Some(files);
+    }
+
     /// The session id under a cell, if there's one Muxin knows (`beelink/codex-3f9a`).
     fn session_at(&self, col: usize, row: usize) -> Option<String> {
         let lookup = self.sessions.as_ref()?;
@@ -710,6 +722,9 @@ impl TerminalView {
         {
             cx.emit(TerminalEvent::Peek(id));
             return;
+        }
+        if e.modifiers.shift {
+            self.aim(None, &e.modifiers, cx);
         }
         if !self.press_target(button, e, (col, row)) {
             self.press(button, e, (col, row, right), cx);
@@ -841,7 +856,7 @@ impl Render for TerminalView {
         let palette = Palette::new(&cx.theme());
         let focused = self.focus.is_focused(window);
         self.look_again();
-        div()
+        let view = div()
             .id("terminal")
             .key_context(CONTEXT)
             .track_focus(&self.focus)
@@ -863,7 +878,8 @@ impl Render for TerminalView {
             .on_action(cx.listener(|_, _: &IncreaseFontSize, _, cx| theme_mod::update_terminal(cx, |a| a.terminal_font_size += 1.)))
             .on_action(cx.listener(|_, _: &DecreaseFontSize, _, cx| theme_mod::update_terminal(cx, |a| a.terminal_font_size -= 1.)))
             .on_action(cx.listener(|_, _: &ResetFontSize, _, cx| theme_mod::update_terminal(cx, |a| a.terminal_font_size = theme_mod::TERMINAL_FONT_SIZE)))
-            .child(render::grid(cx.entity(), palette, focused, self.cursor_on || !focused, Metrics::current(cx)))
+            .child(render::grid(cx.entity(), palette, focused, self.cursor_on || !focused, Metrics::current(cx)));
+        self.drag_files(view, cx)
     }
 }
 

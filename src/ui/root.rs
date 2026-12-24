@@ -491,6 +491,8 @@ pub struct Root {
     /// The terminal's share of a split page, and whether its divider is being dragged.
     pub(super) split_ratio: f32,
     pub(super) split_resizing: bool,
+    /// Each session's files panel, open or not (see file_panel.rs).
+    pub(super) file_panels: HashMap<String, Entity<super::file_panel::FilePanel>>,
     /// How git is set up on each machine (the machine page's Git card), and fixes in flight.
     pub(super) machine_git: std::collections::HashMap<String, super::github::Load<crate::api::GitSetupOut>>,
     pub(super) git_fixing: std::collections::HashSet<String>,
@@ -725,6 +727,7 @@ impl Root {
             zoomed: None,
             split_ratio: cx.global::<super::theme::Appearance>().split_ratio.clamp(0.2, 0.8),
             split_resizing: false,
+            file_panels: HashMap::new(),
             machine_git: Default::default(),
             git_fixing: Default::default(),
             #[cfg(feature = "recipes")]
@@ -881,6 +884,7 @@ impl Root {
             super::theme::remember(cx, |a| a.favorite_machines.retain(|f| ids.contains(f)));
         }
         self.snapshot = snapshot;
+        self.follow_files(cx);
         cx.notify();
     }
 
@@ -1395,6 +1399,11 @@ impl Root {
                     }
                 });
                 self.track(task);
+            }
+            // A session with its files beside the terminal.
+            "files" => {
+                self.navigate(Route::Session(arg.into()), window, cx);
+                self.toggle_files(arg, window, cx);
             }
             // A session with its machine's desktop beside the terminal.
             "split" => {
@@ -4248,6 +4257,7 @@ impl Root {
                 self.split.remove(&key);
             }
             None => {
+                self.close_files(session_id, cx);
                 self.split.insert(session_id.to_string());
             }
         }
