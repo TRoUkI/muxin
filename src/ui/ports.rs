@@ -8,6 +8,7 @@ use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
 use super::github::Load;
 use super::kit::{self, Button, ButtonStyle, icon, spinner};
 use super::root::Root;
+use super::terminal::LocalUrl;
 use super::theme::Theme;
 use crate::fleet::model::Machine;
 use crate::fleet::ports::{Forward, ListeningPort};
@@ -232,10 +233,38 @@ impl Root {
     /// Opens a machine's port here (localhost), remembered for next time;
     /// `browse` opens it in the browser too.
     pub(super) fn open_port(&mut self, machine_id: &str, port: u16, host: Option<String>, browse: bool, cx: &mut Context<Self>) {
+        self.forward_then(machine_id, port, host, None, move |f, cx| if browse { cx.open_url(&f.url()) }, cx);
+    }
+
+    /// Opens a link in a session's terminal to a server on its machine: its
+    /// port here first, then the same page at it.
+    pub(super) fn open_local(&mut self, session_id: &str, url: LocalUrl, cx: &mut Context<Self>) {
+        let Some(info) = self.snapshot.sessions.iter().find(|s| s.id == session_id) else { return };
+        if info.box_id.is_some() {
+            self.notify_user("That server is inside the box, so Muxin can't open it here.", true, cx);
+            return;
+        }
+        let machine = info.machine_id.clone();
+        // This computer's own: nothing to bring here.
+        if self.snapshot.machines.iter().any(|m| m.id == machine && m.local) {
+            cx.open_url(&url.at(url.port));
+            return;
+        }
+        // Ports under 1024 may be root's here: the usual stand-ins.
+        let local = match url.port {
+            443 => Some(8443),
+            p if p < 1024 => Some(8000 + p),
+            _ => None,
+        };
+        let (port, connect) = (url.port, url.connect.clone());
+        self.forward_then(&machine, port, Some(connect), local, move |f, cx| cx.open_url(&url.at(f.local_port)), cx);
+    }
+
+    fn forward_then(&mut self, machine_id: &str, port: u16, host: Option<String>, local: Option<u16>, then: impl FnOnce(&Forward, &mut Context<Self>) + 'static, cx: &mut Context<Self>) {
         let (engine, id) = (self.engine.clone(), machine_id.to_string());
         let job = engine.runtime().spawn({
             let (engine, id) = (engine.clone(), id.clone());
-            async move { engine.forward(&id, port, host.as_deref(), None).await }
+            async move { engine.forward(&id, port, host.as_deref(), local).await }
         });
         let task = cx.spawn(async move |this, cx| {
             let result = job.await.unwrap_or_else(|e| Err(e.to_string()));
@@ -247,9 +276,7 @@ impl Root {
                             a.forwards.retain(|x| !x.starts_with(&format!("{}:{}:", f.machine_id, f.port)));
                             a.forwards.push(entry);
                         });
-                        if browse {
-                            cx.open_url(&f.url());
-                        }
+                        then(&f, cx);
                     }
                     Err(e) => this.notify_user(e, true, cx),
                 }

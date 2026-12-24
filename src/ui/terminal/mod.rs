@@ -8,6 +8,7 @@ mod colors;
 pub(super) mod ime;
 pub(super) mod keys;
 mod render;
+mod targets;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -84,6 +85,7 @@ pub fn font_family(window: &Window) -> gpui::SharedString {
 }
 
 pub use render::{DEFAULT_FONT, monospace_families, set_font};
+pub use targets::LocalUrl;
 
 /// Hands terminal events from the PTY thread to the view.
 #[derive(Clone)]
@@ -219,6 +221,8 @@ pub enum TerminalEvent {
     /// A session id in the text (`beelink/codex-3f9a`) was ⌘-clicked (Ctrl
     /// elsewhere): to peek at it.
     Peek(String),
+    /// A link to a server on its machine was clicked. (Others open by themselves.)
+    Local(LocalUrl),
 }
 
 /// A session's full id from an id or name in a terminal's text, when it's one Muxin knows.
@@ -238,6 +242,8 @@ pub struct TerminalView {
     scroll_rest: f32,
     /// The pointer is on a session id with ⌘ held (it's a link then).
     on_link: bool,
+    /// What a click opens (see targets.rs).
+    aim: targets::Aim,
     /// Which session ids in its text are links: the full id of a session
     /// Muxin knows by that id or name (`set_sessions`). None: no links.
     sessions: Option<SessionLookup>,
@@ -473,6 +479,7 @@ impl TerminalView {
             pressed: None,
             scroll_rest: 0.,
             on_link: false,
+            aim: Default::default(),
             sessions: None,
             cursor_on: true,
             typed_at: Instant::now(),
@@ -704,6 +711,13 @@ impl TerminalView {
             cx.emit(TerminalEvent::Peek(id));
             return;
         }
+        if !self.press_target(button, e, (col, row)) {
+            self.press(button, e, (col, row, right), cx);
+        }
+    }
+
+    /// A press that opens nothing: the program's, or the start of a selection.
+    fn press(&mut self, button: MouseButton, e: &MouseDownEvent, (col, row, right): (usize, usize, bool), cx: &mut Context<Self>) {
         if let Some(mode) = self.reporting(&e.modifiers) {
             let code = match button {
                 MouseButton::Left => 0,
@@ -738,6 +752,13 @@ impl TerminalView {
             self.on_link = on_link;
             cx.notify();
         }
+        // Dragged off a link it was pressed on: what a press does elsewhere, from there.
+        if let Some(down) = self.leave_target((col, row)) {
+            if let Some(cell) = self.cell(down.position) {
+                self.press(MouseButton::Left, &down, cell, cx);
+            }
+        }
+        self.aim(Some((col, row)), &e.modifiers, cx);
         if let (Some((code, last)), Some(mode)) = (self.pressed, self.reporting(&e.modifiers)) {
             if last != (col, row) && mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
                 self.pressed = Some((code, (col, row)));
@@ -757,6 +778,9 @@ impl TerminalView {
     }
 
     fn mouse_up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if e.button == MouseButton::Left && self.release_target(e, cx) {
+            return;
+        }
         if let Some((code, cell)) = self.pressed.take() {
             if let Some(mode) = self.reporting(&e.modifiers) {
                 let cell = self.cell(e.position).map(|(c, r, _)| (c, r)).unwrap_or(cell);
@@ -816,13 +840,14 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::new(&cx.theme());
         let focused = self.focus.is_focused(window);
+        self.look_again();
         div()
             .id("terminal")
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .size_full()
             .bg(palette.bg)
-            .cursor(if self.on_link { CursorStyle::PointingHand } else { CursorStyle::IBeam })
+            .cursor(if self.on_link || self.aim.on_target() { CursorStyle::PointingHand } else { CursorStyle::IBeam })
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, e, window, cx| this.mouse_down(MouseButton::Left, e, window, cx)))
             .on_mouse_down(MouseButton::Middle, cx.listener(|this, e, window, cx| this.mouse_down(MouseButton::Middle, e, window, cx)))
@@ -832,6 +857,8 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_hover(cx.listener(|this, on: &bool, _, cx| if !on { this.aim(None, &Modifiers::default(), cx) }))
+            .when_some(self.aim.tip(), |d, tip| d.tooltip(move |window, cx| super::kit::Tooltip::view(tip.clone(), window, cx)))
             .on_scroll_wheel(cx.listener(Self::scroll))
             .on_action(cx.listener(|_, _: &IncreaseFontSize, _, cx| theme_mod::update_terminal(cx, |a| a.terminal_font_size += 1.)))
             .on_action(cx.listener(|_, _: &DecreaseFontSize, _, cx| theme_mod::update_terminal(cx, |a| a.terminal_font_size -= 1.)))

@@ -200,6 +200,7 @@ impl Root {
         let shell = self.snapshot.sessions.iter().find(|s| s.id == id).is_some_and(|s| s.agent == "shell");
         self._subscriptions.push(cx.subscribe_in(&view, window, move |this, _, event: &TerminalEvent, window, cx| match event {
             TerminalEvent::Peek(other) => this.peek_session(&sid, other, window, cx),
+            TerminalEvent::Local(url) => this.open_local(&sid, url.clone(), cx),
             TerminalEvent::Exited(code) => {
                 // A session without the agent ends with its terminal: a shell that
                 // exits or an agent that quits cleanly closes; a crash stays.
@@ -2465,7 +2466,9 @@ fn demo_screen(agent: &str) -> Vec<u8> {
             format!("{green}ci@forge{reset} {bold}~/code/checkout{reset} % git status --short"),
             format!(" M src/cart/applyCoupon.ts"),
             format!(" M e2e/checkout.spec.ts"),
-            format!("{green}ci@forge{reset} {bold}~/code/checkout{reset} % "),
+            format!("{green}ci@forge{reset} {bold}~/code/checkout{reset} % npm run dev"),
+            "  Local:  http://localhost:5173/".into(),
+            "  Docs:   https://muxin.dev/docs".into(),
         ],
         _ => vec![
             format!("{green}ci@beacon{reset}:{bold}~/api{reset}$ opencode"),
