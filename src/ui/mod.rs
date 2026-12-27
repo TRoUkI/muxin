@@ -16,6 +16,7 @@ mod github;
 mod hosted;
 mod input;
 mod kit;
+mod live_view;
 mod logs;
 mod menu;
 mod notify;

@@ -143,7 +143,7 @@ fn summary(times: &mut [Duration]) -> String {
 
 /// One runtime for all of them: the app's endpoints for direct connections
 /// are made once a process, on the runtime that first uses them.
-fn runtime() -> &'static tokio::runtime::Runtime {
+pub(super) fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
     RUNTIME.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().expect("a runtime"))
 }
@@ -283,8 +283,8 @@ async fn counted_link(agent: SocketAddr) -> Counted {
 }
 
 /// A test agent listening in a home of its own.
-struct TestAgent {
-    home: std::path::PathBuf,
+pub(super) struct TestAgent {
+    pub(super) home: std::path::PathBuf,
     id: String,
     paired: direct::Paired,
     listener: std::process::Child,
@@ -306,7 +306,7 @@ impl TestAgent {
 
     /// Starts `MUXIN_TEST_AGENT` and links to it directly, through a slow
     /// link (bytes a second, delay each way, queue) when asked.
-    async fn start(tag: &str, slow: Option<(f64, Duration, Duration)>) -> (TestAgent, Arc<Link>) {
+    pub(super) async fn start(tag: &str, slow: Option<(f64, Duration, Duration)>) -> (TestAgent, Arc<Link>) {
         Self::start_with(tag, slow, &[]).await
     }
 
@@ -358,7 +358,7 @@ impl TestAgent {
     }
 
     /// Stops it and everything it started, and removes its home.
-    async fn stop(mut self, l: &Link) {
+    pub(super) async fn stop(mut self, l: &Link) {
         for s in l.request(json!({ "op": "list" }), Duration::from_secs(5)).await.ok().and_then(|r| r["sessions"].as_array().cloned()).unwrap_or_default() {
             let _ = l.request(json!({ "op": "stop", "name": s["name"] }), Duration::from_secs(10)).await;
         }

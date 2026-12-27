@@ -9,7 +9,7 @@ use super::root::{
     AddMachine, CheckNow, ClosePane, CommandPalette, EndSession, FocusFilter, GoBack, GoForward, GoToMachine1, GoToMachine2, GoToMachine3, GoToMachine4, GoToMachine5,
     GoToMachine6, GoToMachine7, GoToMachine8, GoToMachine9, GoToSession1, GoToSession2, GoToSession3, GoToSession4, GoToSession5, GoToSession6, GoToSession7,
     GoToSession8, GoToSession9, NewSession, NextAgent, NextDesktop, NextPane, NextSession, OpenSettings, PreviousAgent, PreviousDesktop, PreviousPane, PreviousSession, RenameShown, ShowGithub,
-    ShowJobs, ShowRun, ShowSchedules, ShowUsage, ShowOverview, ShowWorkspaces, ShowBoxes, SplitDown, SplitRight, SyncGitHub, QuickOpen, ToggleActivity, ToggleSidebar,
+    ShowJobs, ShowRun, ShowLiveView, ShowSchedules, ShowUsage, ShowOverview, ShowWorkspaces, ShowBoxes, SplitDown, SplitRight, SyncGitHub, QuickOpen, ToggleActivity, ToggleSidebar,
     ZoomPane,
 };
 use super::theme::Appearance;
@@ -48,6 +48,7 @@ pub const ALL: &[Shortcut] = &[
     shortcut!("schedules", "Schedules", page("ctrl-7", "alt-7"), ShowSchedules),
     shortcut!("workspaces", "Agents' workspaces", "", ShowWorkspaces),
     shortcut!("activity", "Activity", "secondary-j", ToggleActivity),
+    shortcut!("live-view", "Live view of the agents", "secondary-shift-l", ShowLiveView),
     shortcut!("settings", "Settings", "secondary-,", OpenSettings),
     shortcut!("check", "Refresh all machines", "secondary-r", CheckNow),
     shortcut!("sync", "Sync GitHub", "secondary-shift-r", SyncGitHub),
