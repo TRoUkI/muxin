@@ -214,6 +214,39 @@ mod tests {
         assert_eq!(ime.range_from_utf16(4..0), 8..8);
     }
 
+    /// On X11, ibus sends what was typed as compound text. GPUI's X11 client
+    /// panics on any it can't read, which ends the app.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn letters_typed_through_ibus_on_x11_are_read() {
+        let mut unread = Vec::new();
+        let mut check = |sent: &[u8], typed: &str| {
+            let read = xim_ctext::compound_text_to_utf8(sent);
+            if !read.as_ref().is_ok_and(|read| read == typed) {
+                unread.push(format!("{typed}: {read:?}"));
+            }
+        };
+        // Cyrillic comes as ISO 8859-5, which has А to я in Unicode's order.
+        for (letter, byte) in ('А'..='я').zip(0xb0..=0xef) {
+            check(&[0x1b, b'-', b'L', byte], &letter.to_string());
+        }
+        for (letter, byte) in "ЄІЇєії".chars().zip([0xa4, 0xa6, 0xa7, 0xf4, 0xf6, 0xf7]) {
+            check(&[0x1b, b'-', b'L', byte], &letter.to_string());
+        }
+        // What ISO 8859-5 doesn't have comes as UTF-8, or from another set.
+        check(b"\x1b%G\xd2\x90\x1b%@", "Ґ");
+        check(b"\x1b%G\xd2\x91\x1b%@", "ґ");
+        check(b"\x1b%G\xca\xbc\x1b%@", "ʼ");
+        check(b"\x1b-F\xa2", "’");
+        check(b"'", "'");
+        // Latin-1 comes as it is.
+        check(b"\xe9", "é");
+        check(b"\xc9", "É");
+        // Several at once.
+        check(b"\x1b-L\xdf\x1b-F\xa2\x1b-L\xef\xe2\xec", "п’ять");
+        assert!(unread.is_empty(), "{unread:#?}");
+    }
+
     #[test]
     fn deleting_or_cancelling_preedit_leaves_no_stale_selection() {
         let mut ime = Composition::default();
