@@ -1,6 +1,8 @@
 pub mod asleep;
 pub mod boxes;
 pub mod build;
+#[cfg(feature = "gui")]
+pub mod chat_files;
 pub mod child;
 pub mod clipboard;
 pub mod code;

@@ -24,7 +24,7 @@ icons!(
     "eye", "link", "users", "user-x", "user-check",
     "agent-claude", "agent-codex", "agent-gemini", "agent-opencode", "agent-agy", "agent-amp", "agent-pi", "agent-copilot", "agent-cursor", "agent-qwen", "agent-droid", "agent-kimi", "agent-github",
     "circle-dot", "git-pull-request", "git-pull-request-draft", "git-merge", "message-square", "lock", "star",
-    "arrow-down", "arrow-up", "book-open", "star-filled", "maximize", "minimize", "panel-right", "panel-left", "columns-2", "rows-2", "pause", "circle-stop",
+    "arrow-down", "arrow-up", "book-open", "star-filled", "maximize", "minimize", "panel-right", "panel-left", "pin", "columns-2", "rows-2", "pause", "circle-stop",
     "folder", "file", "sliders-horizontal", "palette", "keyboard", "cloud", "tablet", "smartphone", "brand-digitalocean", "pencil", "code", "corner-down-right", "arrow-right-left",
     // The glyphs of each icon style (see kit::IconStyle): pf- Phosphor (MIT),
     // so- Solar (CC BY 4.0), mc- MingCute (Apache-2.0), fl- Fluent (MIT),

@@ -48,6 +48,8 @@ async-trait = "0.1"
 bytes = "1"
 # Pairing an iPad (src/share/pair.rs): the link as a QR code, in the terminal and the app.
 qrcode = { version = "0.14", default-features = false }
+# Reads the Markdown of the files panel (src/ui/markdown.rs).
+pulldown-cmark = { version = "0.13.6", default-features = false, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Already part of GPUI's dependency tree; used to set the Dock icon when running
@@ -128,7 +130,7 @@ default = ["gui", "recipes"]
 # The native window. Build with `--no-default-features --features recipes` for a
 # headless CLI + MCP server that needs no GUI libraries (Linux servers, CI,
 # agent boxes).
-gui = ["dep:gpui", "dep:unicode-segmentation", "dep:cocoa", "dep:objc", "dep:block", "dep:raw-window-handle", "dep:alacritty_terminal", "dep:image", "dep:smallvec", "dep:ksni", "dep:zbus", "dep:windows", "dep:tray-icon", "dep:resvg", "dep:x11rb", "dep:wayland-client", "dep:wayland-backend", "dep:wayland-protocols"]
+gui = ["dep:gpui", "dep:unicode-segmentation", "dep:cocoa", "dep:objc", "dep:block", "dep:raw-window-handle", "dep:alacritty_terminal", "dep:image", "dep:smallvec", "dep:pulldown-cmark", "dep:ksni", "dep:zbus", "dep:windows", "dep:tray-icon", "dep:resvg", "dep:x11rb", "dep:wayland-client", "dep:wayland-backend", "dep:wayland-protocols"]
 # Recipes (src/recipe): components a machine can have, checking which it has, installing what's missing and updating what's behind. A feature of its own so a build can leave them out; the code outside src/recipe that's theirs is marked with it.
 recipes = []
 
