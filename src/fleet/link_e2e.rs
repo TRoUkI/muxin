@@ -478,6 +478,40 @@ fn lanes_work_with_any_agent() {
     });
 }
 
+/// A file given to a session lands in its folder, whole and private, and goes
+/// when the session does; one that's stopped leaves the link working.
+#[cfg(feature = "gui")]
+#[test]
+#[ignore]
+fn a_session_takes_files_and_they_go_with_it() {
+    use super::session_files::{SessionFile, copy_over};
+    runtime().block_on(async {
+        let (machine, l) = TestAgent::start("give", None).await;
+        start_session(&l, &machine.home, "taker", "exec cat").await;
+        let bytes: Vec<u8> = (0..3_000_001u32).map(|i| (i * 7 % 251) as u8).collect();
+        let image = SessionFile::Image { ext: "png", bytes: Arc::new(bytes.clone()) };
+        let first = copy_over(l.clone(), "taker", image.clone(), false).await.unwrap();
+        let folder = machine.home.join(".muxen/sessions/taker/files");
+        assert!(std::path::Path::new(&first).starts_with(&folder), "{first}");
+        assert!(std::fs::read(&first).unwrap() == bytes, "it arrives whole");
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&first).unwrap().permissions()) & 0o077, 0);
+        // Another of the same name is a file of its own; an empty one is fine too.
+        let from = machine.home.join("my notes.txt");
+        std::fs::write(&from, b"").unwrap();
+        let second = copy_over(l.clone(), "taker", SessionFile::Path(from.clone()), false).await.unwrap();
+        let third = copy_over(l.clone(), "taker", SessionFile::Path(from), false).await.unwrap();
+        assert!(second.ends_with("-my-notes.txt") && second != third, "{second} {third}");
+        assert_eq!(std::fs::read(&third).unwrap(), b"");
+        assert_eq!(copy_over(l.clone(), "taker", image, true).await, Err("Stopped.".to_string()));
+        assert_eq!(l.request(json!({ "op": "ping" }), Duration::from_secs(5)).await.unwrap()["ok"], true);
+        let r = l.request(json!({ "op": "stop", "name": "taker" }), Duration::from_secs(10)).await.unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(!folder.exists(), "deleted with the session");
+        machine.stop(&l).await;
+    });
+}
+
 /// An app from before lanes (one stream, never a `priority`) is served by
 /// a new agent as before: run with the new agent.
 #[test]

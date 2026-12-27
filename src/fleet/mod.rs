@@ -26,6 +26,9 @@ pub mod procs;
 pub mod quiet;
 pub mod remote_desktop;
 pub mod report;
+// Files given to a session in the window.
+#[cfg(feature = "gui")]
+pub mod session_files;
 pub mod sessions;
 #[cfg(test)]
 mod sleep_e2e;
