@@ -8,11 +8,24 @@ use std::rc::Rc;
 use gpui::{AnyElement, App, FontStyle, FontWeight, Hsla, InteractiveText, SharedString, StrikethroughStyle, StyledText, TextRun, UnderlineStyle, Window, div, prelude::*, px};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-use super::kit::corner;
+use super::kit::{Tooltip, corner};
 use super::theme::{ActiveTheme, mono_font};
 
-/// Lines of code drawn as one block: a longer one is several, joined.
+/// What's drawn as one block, at most: longer code, tables and texts are
+/// several, joined. Bytes are of code and of a text.
 const CODE_LINES: usize = 80;
+const CODE_BYTES: usize = 8000;
+const TABLE_ROWS: usize = 40;
+const TEXT_BYTES: usize = 4000;
+/// A longer line of code goes on in the next.
+const LINE: usize = 500;
+/// The most drawn of a table's cell, in bytes, and of its columns.
+const CELL: usize = 1000;
+const COLUMNS: usize = 100;
+/// The most levels of quotes and lists drawn. (Each quote is a box in the
+/// one around it: thousands are more than the stack holds.)
+const QUOTES: usize = 8;
+const DEPTH: usize = 10;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Style {
@@ -50,6 +63,49 @@ impl Rich {
             }
         }
     }
+
+    /// The links whose text isn't their address, which a tooltip says.
+    fn hidden(&self) -> Vec<(Range<usize>, SharedString)> {
+        self.links.iter().filter(|(l, to)| self.text[l.clone()] != **to).map(|(l, to)| (l.clone(), to.clone().into())).collect()
+    }
+
+    /// Where a piece from `from`, of at most `max` bytes, ends: after a space, if it has any.
+    fn break_at(&self, from: usize, max: usize) -> usize {
+        let rest = &self.text[from..];
+        if rest.len() <= max {
+            return self.text.len();
+        }
+        let end = floor(rest, max);
+        from + rest[..end].rfind(' ').map_or(end, |i| i + 1)
+    }
+
+    fn slice(&self, part: Range<usize>) -> Rich {
+        fn within<T: Clone>(all: &[(Range<usize>, T)], part: &Range<usize>) -> Vec<(Range<usize>, T)> {
+            let from = all.partition_point(|(r, _)| r.end <= part.start);
+            all[from..].iter().take_while(|(r, _)| r.start < part.end).map(|(r, v)| (r.start.max(part.start) - part.start..r.end.min(part.end) - part.start, v.clone())).collect()
+        }
+        Rich { text: self.text[part.clone()].to_string(), styles: within(&self.styles, &part), links: within(&self.links, &part) }
+    }
+
+    /// In pieces short enough to draw.
+    fn pieces(self) -> Vec<Rich> {
+        if self.text.len() <= TEXT_BYTES {
+            return vec![self];
+        }
+        let mut out = Vec::new();
+        let mut from = 0;
+        while from < self.text.len() {
+            let to = self.break_at(from, TEXT_BYTES);
+            out.push(self.slice(from..to));
+            from = to;
+        }
+        out
+    }
+}
+
+/// The last place at or before `at` where `text` can be cut.
+fn floor(text: &str, at: usize) -> usize {
+    (0..=at.min(text.len())).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,9 +114,19 @@ pub enum Kind {
     Text(Rich),
     /// Some lines of code; whether they're its first and its last.
     Code(String, bool, bool),
-    /// The head's cells, then each row's.
-    Table(Vec<Vec<Rich>>),
+    Table(Rows),
     Rule,
+}
+
+/// Some rows of a table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rows {
+    /// The first of them is the table's head, when they're its `first`.
+    rows: Vec<Vec<Rich>>,
+    /// Each column's longest text, in the whole table.
+    widths: Rc<Vec<f32>>,
+    first: bool,
+    last: bool,
 }
 
 /// A piece of a document, top to bottom.
@@ -81,10 +147,49 @@ pub fn plain(text: &str) -> Vec<Block> {
 }
 
 fn code(text: &str, out: &mut Vec<Block>, depth: usize, quotes: usize) {
-    let lines: Vec<&str> = text.trim_end_matches('\n').split('\n').collect();
-    let count = lines.len().div_ceil(CODE_LINES);
-    for (i, part) in lines.chunks(CODE_LINES).enumerate() {
-        out.push(Block { depth, marker: None, quotes, kind: Kind::Code(part.join("\n"), i == 0, i + 1 == count) });
+    let mut parts = vec![String::new()];
+    let mut lines = 0;
+    for line in text.trim_end_matches('\n').split('\n') {
+        let mut line = line;
+        loop {
+            let (piece, rest) = line.split_at(floor(line, LINE));
+            let part = parts.last_mut().unwrap();
+            if lines == CODE_LINES || lines > 0 && part.len() + piece.len() > CODE_BYTES {
+                parts.push(piece.to_string());
+                lines = 1;
+            } else {
+                if lines > 0 {
+                    part.push('\n');
+                }
+                part.push_str(piece);
+                lines += 1;
+            }
+            line = rest;
+            if line.is_empty() {
+                break;
+            }
+        }
+    }
+    let count = parts.len();
+    for (i, part) in parts.into_iter().enumerate() {
+        out.push(Block { depth, marker: None, quotes, kind: Kind::Code(part, i == 0, i + 1 == count) });
+    }
+}
+
+fn table_done(mut rows: Vec<Vec<Rich>>, out: &mut Vec<Block>, depth: usize, quotes: usize) {
+    for cell in rows.iter_mut().flatten().filter(|c| c.text.len() > CELL) {
+        *cell = cell.slice(0..cell.break_at(0, CELL));
+        cell.push("…", Style { muted: true, ..Default::default() }, None);
+    }
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    // Short columns whole; the rest of the room to the long ones, by their longest text.
+    let widths: Vec<f32> = (0..columns).map(|c| rows.iter().filter_map(|r| r.get(c)).map(|r| r.text.chars().count()).max().unwrap_or(0).clamp(2, 60) as f32).collect();
+    let widths = Rc::new(widths);
+    let count = rows.len().div_ceil(TABLE_ROWS);
+    let mut rows = rows.into_iter();
+    for i in 0..count {
+        let part = Rows { rows: rows.by_ref().take(TABLE_ROWS).collect(), widths: widths.clone(), first: i == 0, last: i + 1 == count };
+        out.push(Block { depth, marker: None, quotes, kind: Kind::Table(part) });
     }
 }
 
@@ -111,7 +216,9 @@ pub fn parse(text: &str) -> Vec<Block> {
         if done.text.is_empty() {
             done.push(" ", Style::default(), None);
         }
-        out.push(Block { depth, marker: marker.take(), quotes, kind: Kind::Text(done) });
+        for piece in done.pieces() {
+            out.push(Block { depth, marker: marker.take(), quotes, kind: Kind::Text(piece) });
+        }
     }
 
     for event in Parser::new_ext(text, options) {
@@ -189,7 +296,9 @@ pub fn parse(text: &str) -> Vec<Block> {
                         HeadingLevel::H3 => 3,
                         _ => 4,
                     };
-                    out.push(Block { depth: lists.len(), marker: marker.take(), quotes, kind: Kind::Heading(level, std::mem::take(&mut rich)) });
+                    for piece in std::mem::take(&mut rich).pieces() {
+                        out.push(Block { depth: lists.len(), marker: marker.take(), quotes, kind: Kind::Heading(level, piece) });
+                    }
                 }
                 TagEnd::Paragraph | TagEnd::Item => text_done(&mut rich, &mut marker, lists.len(), quotes, &mut out),
                 TagEnd::List(_) => {
@@ -206,13 +315,14 @@ pub fn parse(text: &str) -> Vec<Block> {
                     }
                 }
                 TagEnd::TableCell => {
-                    if let Some(row) = table.as_mut().and_then(|t| t.last_mut()) {
-                        row.push(std::mem::take(&mut rich));
+                    let cell = std::mem::take(&mut rich);
+                    if let Some(row) = table.as_mut().and_then(|t| t.last_mut()).filter(|r| r.len() < COLUMNS) {
+                        row.push(cell);
                     }
                 }
                 TagEnd::Table => {
                     if let Some(rows) = table.take() {
-                        out.push(Block { depth: lists.len(), marker: None, quotes, kind: Kind::Table(rows) });
+                        table_done(rows, &mut out, lists.len(), quotes);
                     }
                 }
                 _ => {}
@@ -220,6 +330,10 @@ pub fn parse(text: &str) -> Vec<Block> {
         }
     }
     text_done(&mut rich, &mut marker, lists.len(), quotes, &mut out);
+    for b in &mut out {
+        b.quotes = b.quotes.min(QUOTES);
+        b.depth = b.depth.min(DEPTH);
+    }
     out
 }
 
@@ -273,7 +387,11 @@ fn rich(id: (&'static str, usize), r: &Rich, bold: bool, color: Hsla, on_link: &
     }
     let (ranges, addresses): (Vec<_>, Vec<String>) = r.links.iter().cloned().unzip();
     let on_link = on_link.clone();
-    InteractiveText::new(id, text).on_click(ranges, move |i, window, cx| on_link(&addresses[i], window, cx)).into_any_element()
+    let hidden = r.hidden();
+    InteractiveText::new(id, text)
+        .on_click(ranges, move |i, window, cx| on_link(&addresses[i], window, cx))
+        .tooltip(move |at, window, cx| hidden.iter().find(|(l, _)| l.contains(&at)).map(|(_, to)| Tooltip::view(to.clone(), window, cx)))
+        .into_any_element()
 }
 
 /// Draws block `ix` of a document.
@@ -309,25 +427,24 @@ pub fn block(ix: usize, b: &Block, on_link: &OnLink, window: &mut Window, cx: &m
             d.style().restrict_scroll_to_axis = Some(true);
             d.into_any_element()
         }
-        Kind::Table(rows) => {
-            let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
-            // Short columns whole; the rest of the room to the long ones, by their longest text.
-            let widths: Vec<f32> = (0..columns).map(|c| rows.iter().filter_map(|r| r.get(c)).map(|r| r.text.chars().count()).max().unwrap_or(0).clamp(2, 60) as f32).collect();
+        Kind::Table(Rows { rows, widths, first, last }) => {
             div()
                 .w_full()
                 .flex()
                 .flex_col()
-                .border_1()
+                .border_x_1()
                 .border_color(theme.border)
-                .rounded(corner(6.))
+                .when(*first, |d| d.border_t_1().rounded_t(corner(6.)))
+                .when(*last, |d| d.border_b_1().rounded_b(corner(6.)))
                 .overflow_hidden()
                 .text_size(px(12.5))
                 .children(rows.iter().enumerate().map(|(n, row)| {
+                    let head = *first && n == 0;
                     div()
                         .flex()
                         .w_full()
-                        .when(n == 0, |d| d.bg(theme.element))
-                        .when(n > 0, |d| d.border_t_1().border_color(theme.border_variant))
+                        .when(head, |d| d.bg(theme.element))
+                        .when(!head, |d| d.border_t_1().border_color(theme.border_variant))
                         .children(widths.iter().enumerate().map(|(c, w)| {
                             let mut d = div().flex_basis(px(w.min(14.) * 7.8 + 20.)).flex_shrink().min_w(px(0.));
                             d.style().flex_grow = Some((w - 14.).max(0.01));
@@ -335,13 +452,13 @@ pub fn block(ix: usize, b: &Block, on_link: &OnLink, window: &mut Window, cx: &m
                                 .px(px(9.))
                                 .py(px(5.))
                                 .when(c > 0, |d| d.border_l_1().border_color(theme.border_variant))
-                                .children(row.get(c).map(|r| rich(("md-cell", ix * 1_000_000 + n * 100 + c), r, n == 0, theme.text, on_link, window, cx)))
+                                .children(row.get(c).map(|r| rich(("md-cell", ix * 1_000_000 + n * 100 + c), r, head, theme.text, on_link, window, cx)))
                         }))
                 }))
                 .into_any_element()
         }
     };
-    let joined = matches!(&b.kind, Kind::Code(_, false, _));
+    let joined = matches!(&b.kind, Kind::Code(_, false, _) | Kind::Table(Rows { first: false, .. }));
     let body = div()
         .flex()
         .w_full()
@@ -375,7 +492,7 @@ mod tests {
                     Kind::Heading(n, r) => format!("h{n} {}", r.text),
                     Kind::Text(r) => r.text.clone(),
                     Kind::Code(t, first, last) => format!("code {first} {last} {t:?}"),
-                    Kind::Table(rows) => rows.iter().map(|r| r.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(",")).collect::<Vec<_>>().join(";"),
+                    Kind::Table(t) => t.rows.iter().map(|r| r.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(",")).collect::<Vec<_>>().join(";"),
                     Kind::Rule => "---".into(),
                 };
                 format!("{}{}{}{what}", ">".repeat(b.quotes), "  ".repeat(b.depth), b.marker.as_ref().map(|m| format!("{m} ")).unwrap_or_default())
@@ -416,6 +533,59 @@ mod tests {
         }
         let Kind::Text(r) = &parse("see [f **g**](h.md)!")[0].kind else { panic!() };
         assert_eq!(r.links, vec![(4..7, "h.md".to_string())]);
+    }
+
+    #[test]
+    fn draws_only_so_many_levels() {
+        let deepest = |text: String| parse(&text).iter().map(|b| (b.quotes, b.depth)).max().unwrap();
+        assert_eq!(deepest(format!("{} x", ">".repeat(3000))), (QUOTES, 0));
+        assert_eq!(deepest((0..60).map(|n| format!("{}- x\n", "  ".repeat(n))).collect()), (0, DEPTH));
+    }
+
+    #[test]
+    fn long_lines_and_tables_are_many_blocks() {
+        // No block is more than a screen or so, and nothing is lost.
+        let line = "é".repeat(100_000);
+        let mut all = String::new();
+        for b in plain(&line) {
+            let Kind::Code(t, ..) = b.kind else { panic!() };
+            assert!(t.len() <= CODE_BYTES + CODE_LINES && t.lines().all(|l| l.len() <= LINE), "{}", t.len());
+            all.push_str(&t.replace('\n', ""));
+        }
+        assert_eq!(all, line);
+
+        let text = "some **bold** and [a link](x.md) ".repeat(3000);
+        let blocks = parse(&text);
+        let mut all = String::new();
+        let mut links = 0;
+        for b in &blocks {
+            let Kind::Text(r) = &b.kind else { panic!() };
+            assert!(r.text.len() <= TEXT_BYTES);
+            assert_eq!(r.styles.iter().fold(0, |at, (s, _)| if s.start == at { s.end } else { panic!("{s:?} after {at}") }), r.text.len());
+            assert!(r.links.iter().all(|(l, _)| "a link".contains(&r.text[l.clone()])));
+            links += r.links.iter().map(|(l, _)| l.len()).sum::<usize>();
+            all.push_str(&r.text);
+        }
+        assert_eq!((all.trim_end(), links), ("some bold and a link ".repeat(3000).trim_end(), 3000 * "a link".len()));
+        assert_eq!(parse(&format!("- {}", "x ".repeat(5000))).iter().filter(|b| b.marker.is_some()).count(), 1);
+
+        let table = parse(&format!("|a|b|\n|-|-|\n{}|{}|y|\n", "|1|2|\n".repeat(100), "x".repeat(5000)));
+        let parts: Vec<&Rows> = table.iter().map(|b| if let Kind::Table(t) = &b.kind { t } else { panic!() }).collect();
+        assert_eq!(parts.iter().map(|t| (t.rows.len(), t.first, t.last)).collect::<Vec<_>>(), [(40, true, false), (40, false, false), (22, false, true)]);
+        assert!(parts.iter().all(|t| t.widths == parts[0].widths));
+        assert_eq!(parts[2].rows[21][0].text, format!("{}…", "x".repeat(CELL)));
+        let wide = parse(&format!("|{}\n|{}\n", "a|".repeat(300), "-|".repeat(300)));
+        assert!(matches!(&wide[0].kind, Kind::Table(t) if t.rows[0].len() == COLUMNS));
+    }
+
+    #[test]
+    fn a_link_says_where_it_goes() {
+        let hidden = |text: &str| {
+            let Kind::Text(r) = &parse(text)[0].kind else { panic!() };
+            r.hidden()
+        };
+        assert_eq!(hidden("see [https://bank.com](https://evil.com)"), [(4..20, "https://evil.com".into())]);
+        assert_eq!(hidden("[https://x.dev](https://x.dev) <https://x.dev>"), []);
     }
 
     #[test]

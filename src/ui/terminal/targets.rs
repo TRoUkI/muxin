@@ -37,19 +37,17 @@ impl LocalUrl {
     pub fn parse(url: &str) -> Option<LocalUrl> {
         let https = scheme(url)? == "https://";
         let after = &url[if https { 8 } else { 7 }..];
-        let (authority, rest) = after.split_at(after.find(['/', '?', '#']).unwrap_or(after.len()));
-        let (host, port) = match authority.rfind(':') {
-            Some(i) if !authority[i..].contains(']') => (&authority[..i], authority[i + 1..].parse().ok().filter(|p| *p > 0)?),
-            _ => (authority, if https { 443 } else { 80 }),
-        };
-        let host = host.to_ascii_lowercase();
-        let loopback = host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback());
+        let rest = &after[after.find(['/', '\\', '?', '#']).unwrap_or(after.len())..];
+        // Read as a browser does, which knows more ways to write it: 127.1, 0, a@localhost.
+        let parsed = reqwest::Url::parse(url).ok()?;
+        let port = parsed.port_or_known_default().filter(|p| *p > 0)?;
+        let host = parsed.host_str()?.trim_end_matches('.').to_string();
+        let ip = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok().map(|ip| ip.to_canonical());
         // The agent tries ::1 too when nothing answers at 127.0.0.1.
-        let connect = match host.as_str() {
-            _ if loopback => host.clone(),
-            "localhost" | "0.0.0.0" => "127.0.0.1".into(),
-            "[::1]" | "[::]" => "::1".into(),
-            h if h.ends_with(".localhost") => "127.0.0.1".into(),
+        let connect = match ip {
+            Some(ip) if ip.is_loopback() => ip.to_string(),
+            Some(ip) if ip.is_unspecified() => if ip.is_ipv4() { "127.0.0.1" } else { "::1" }.into(),
+            None if host == "localhost" || host.ends_with(".localhost") => "127.0.0.1".into(),
             _ => return None,
         };
         // The forward listens on this computer's 127.0.0.1 only.
@@ -512,6 +510,10 @@ pub(super) mod tests {
         assert_eq!(l("http://shop.localhost:3000").unwrap().at(3001), "http://shop.localhost:3001");
         let six = l("http://[::1]:3000/x").unwrap();
         assert_eq!((six.connect.as_str(), six.at(3000).as_str()), ("::1", "http://localhost:3000/x"));
+        for (same, connect) in [("a@localhost", "127.0.0.1"), ("localhost.", "127.0.0.1"), ("0", "127.0.0.1"), ("127.1", "127.0.0.1"), ("2130706433", "127.0.0.1"), ("[::ffff:127.0.0.1]", "127.0.0.1"), ("127.0.0.2", "127.0.0.2")] {
+            let local = LocalUrl::parse(&format!("http://{same}:3000/x")).unwrap_or_else(|| panic!("{same}"));
+            assert_eq!((local.connect.as_str(), local.at(3001).replace("127.0.0.1", "localhost").as_str()), (connect, "http://localhost:3001/x"), "{same}");
+        }
         for other in ["http://x.dev:3000", "http://localhost.evil.com", "http://localhost:3000@evil.com/", "http://localhost:0", "http://localhost:99999", "http://192.168.0.2:3000", "ftp://localhost"] {
             assert_eq!(l(other), None, "{other}");
         }

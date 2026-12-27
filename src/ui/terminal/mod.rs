@@ -723,7 +723,8 @@ impl TerminalView {
             cx.emit(TerminalEvent::Peek(id));
             return;
         }
-        if e.modifiers.shift {
+        // These select, also on a file's name: it isn't dragged then.
+        if e.modifiers.shift || e.click_count > 1 {
             self.aim(None, &e.modifiers, cx);
         }
         if !self.press_target(button, e, (col, row)) {
@@ -872,6 +873,10 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_move(cx.listener(Self::mouse_move))
+            // Does nothing, but with it GPUI always notes that the button was let
+            // go. Without, a press on a file's name that is gone by then would
+            // start dragging the next name pointed at.
+            .on_click(|_, _, _| {})
             .on_hover(cx.listener(|this, on: &bool, _, cx| if !on { this.aim(None, &Modifiers::default(), cx) }))
             .when_some(self.aim.tip(), |d, tip| d.tooltip(move |window, cx| super::kit::Tooltip::view(tip.clone(), window, cx)))
             .on_scroll_wheel(cx.listener(Self::scroll))

@@ -115,7 +115,9 @@ impl FilePanel {
                             this.look(cx);
                         }
                         looks = looks.wrapping_add(1);
-                        if looks % REREAD == 0 {
+                        // Not one that couldn't be read: asking again can be
+                        // what cuts the machine's link (a file too big for it).
+                        if looks % REREAD == 0 && this.doc.as_ref().is_some_and(|d| d.error.is_none()) {
                             this.read_again(cx);
                         }
                     }
@@ -503,7 +505,9 @@ impl Render for FilePanel {
             banner("file-newer", "file", format!("{} is newer.", name_of(&path)))
                 .child(Button::new("file-newer-open", "Open").on_click(cx.listener(move |this, _, _, cx| this.show(path.clone(), cx))))
         });
-        let error = loaded.and_then(|d| d.error.clone()).map(|e| banner("file-error", "circle-alert", e));
+        let error = loaded.and_then(|d| d.error.clone()).map(|e| {
+            banner("file-error", "circle-alert", e).child(Button::new("file-error-again", "Try again").on_click(cx.listener(|this, _, _, cx| this.read_again(cx))))
+        });
         let cut = loaded.filter(|d| d.file.cut).map(|_| banner("file-cut", "info", "This file is long: only its end is shown.".into()));
         div()
             .size_full()
