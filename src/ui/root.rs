@@ -38,6 +38,7 @@ actions!(
         ShowUsage,
         ShowRun,
         ShowSchedules,
+        ShowLiveView,
         GoToMachine1,
         GoToMachine2,
         GoToMachine3,
@@ -211,6 +212,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Run on Machines", ShowRun),
                 MenuItem::action("Schedules", ShowSchedules),
                 MenuItem::action("Activity", ToggleActivity),
+                MenuItem::action("Live View", ShowLiveView),
                 MenuItem::separator(),
                 MenuItem::action("Back", GoBack),
                 MenuItem::action("Forward", GoForward),
@@ -4408,6 +4410,7 @@ impl Render for Root {
             .on_action(cx.listener(|this, _: &ShowGithub, window, cx| this.navigate(Route::Github, window, cx)))
             .on_action(cx.listener(|this, _: &ShowUsage, window, cx| this.navigate(Route::Usage, window, cx)))
             .on_action(cx.listener(|this, _: &ShowRun, window, cx| this.navigate(Route::Run, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowLiveView, _, cx| super::live_view::open(this.engine.clone(), cx)))
             .on_action(cx.listener(|this, _: &ShowSchedules, window, cx| this.navigate(Route::Schedules, window, cx)))
             .on_action(cx.listener(|this, _: &GoToMachine1, window, cx| this.go_to_machine(1, window, cx)))
             .on_action(cx.listener(|this, _: &GoToMachine2, window, cx| this.go_to_machine(2, window, cx)))

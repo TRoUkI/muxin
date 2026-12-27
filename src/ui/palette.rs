@@ -63,6 +63,7 @@ enum Command {
     NewSession,
     NewWorkspace,
     CopyFiles,
+    LiveView,
     CheckMachines,
     SyncGitHub,
     ToggleSidebar,
@@ -339,6 +340,7 @@ impl Root {
                     _ => {}
                 },
                 Command::NewWorkspace => self.show_new_workspace(None, window, cx),
+                Command::LiveView => super::live_view::open(self.engine.clone(), cx),
                 Command::CopyFiles => self.show_copy_files(None, None, window, cx),
                 Command::NewSnippet => self.show_snippet_dialog(None, None, window, cx),
                 Command::CheckMachines => self.engine.trigger_check(None),
@@ -538,6 +540,7 @@ impl Root {
             item("Go to Usage", "gauge", Some("usage"), Run::Go(Route::Usage)),
             item("Run a command on machines…", "zap", Some("run"), Run::Go(Route::Run)),
             item("Go to Activity", "activity", Some("activity"), Run::Go(Route::Activity)),
+            item("Open the live view", "eye", Some("live-view"), Run::Do(Command::LiveView)),
             item("Refresh all machines", "refresh-cw", Some("check"), Run::Do(Command::CheckMachines)),
             item("Sync GitHub", "refresh-cw", Some("sync"), Run::Do(Command::SyncGitHub)),
             item("Hide or show the sidebar", "panel-left", Some("sidebar"), Run::Do(Command::ToggleSidebar)),

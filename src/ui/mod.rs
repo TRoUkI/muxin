@@ -17,6 +17,7 @@ mod github;
 mod hosted;
 mod input;
 mod kit;
+mod live_view;
 mod logs;
 mod markdown;
 mod menu;
