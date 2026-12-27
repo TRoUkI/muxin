@@ -216,7 +216,7 @@ impl Engine {
 
     /// The machine's live link, with an agent that knows files (updated if
     /// needed). None: no agent there (Windows), or it can't be reached that way.
-    async fn files_link(self: &Arc<Self>, spec: &MachineSpec) -> Option<Arc<Link>> {
+    pub(super) async fn files_link(self: &Arc<Self>, spec: &MachineSpec) -> Option<Arc<Link>> {
         let (_, probe) = self.machine(&spec.id)?;
         agent::ensure(spec, probe.as_ref()).await.ok()?;
         let l = link::get(spec).await?;
@@ -305,7 +305,7 @@ impl Drop for Source {
 }
 
 /// Where a copy's tar stream goes.
-enum Sink {
+pub(super) enum Sink {
     Link { link: Arc<Link>, channel: u32, rx: mpsc::UnboundedReceiver<(u8, Vec<u8>)>, inflight: u64, ended: Option<Vec<u8>> },
     Process { child: Child, stdin: Option<ChildStdin> },
 }
@@ -313,19 +313,7 @@ enum Sink {
 impl Sink {
     async fn open(engine: &Arc<Engine>, spec: &MachineSpec, dir: &str) -> Result<Sink, String> {
         if let Some(l) = engine.files_link(spec).await {
-            let (channel, rx) = l.open_channel();
-            let r = l.request(json!({ "op": "unpack", "channel": channel, "dir": dir }), Duration::from_secs(30)).await;
-            return match r {
-                Ok(r) if r["ok"].as_bool() == Some(true) => Ok(Sink::Link { link: l, channel, rx, inflight: 0, ended: None }),
-                Ok(r) => {
-                    l.close_channel(channel);
-                    Err(format!("{}: {}", spec.name, r["error"].as_str().unwrap_or("couldn't write there")))
-                }
-                Err(e) => {
-                    l.close_channel(channel);
-                    Err(format!("{}: {e}", spec.name))
-                }
-            };
+            return Sink::over(l, dir).await.map(|(sink, _)| sink).map_err(|e| format!("{}: {e}", spec.name));
         }
         no_ssh(spec)?;
         let script = format!("mkdir -p {d} && tar -C {d} -xf -", d = shell_path(dir));
@@ -334,7 +322,24 @@ impl Sink {
         Ok(Sink::Process { child, stdin })
     }
 
-    async fn write(&mut self, data: &[u8]) -> Result<(), String> {
+    /// Into a folder over the machine's link; also returns where that is, absolute.
+    pub(super) async fn over(l: Arc<Link>, dir: &str) -> Result<(Sink, String), String> {
+        let (channel, rx) = l.open_channel();
+        let r = l.request(json!({ "op": "unpack", "channel": channel, "dir": dir }), Duration::from_secs(30)).await;
+        match r {
+            Ok(r) if r["ok"].as_bool() == Some(true) => Ok((Sink::Link { link: l, channel, rx, inflight: 0, ended: None }, r["path"].as_str().unwrap_or(dir).to_string())),
+            Ok(r) => {
+                l.close_channel(channel);
+                Err(r["error"].as_str().unwrap_or("couldn't write there").to_string())
+            }
+            Err(e) => {
+                l.close_channel(channel);
+                Err(e)
+            }
+        }
+    }
+
+    pub(super) async fn write(&mut self, data: &[u8]) -> Result<(), String> {
         match self {
             Sink::Link { link, channel, rx, inflight, ended } => {
                 link.send(*channel, link::DATA, data);
@@ -361,7 +366,7 @@ impl Sink {
     }
 
     /// That was all: waits for the files to be written.
-    async fn finish(&mut self) -> Result<(), String> {
+    pub(super) async fn finish(&mut self) -> Result<(), String> {
         match self {
             Sink::Link { link, channel, rx, ended, .. } => {
                 if let Some(result) = ended.take() {
@@ -385,7 +390,7 @@ impl Sink {
         }
     }
 
-    fn stop(&mut self) {
+    pub(super) fn stop(&mut self) {
         match self {
             Sink::Link { link, channel, .. } => link.close_channel(*channel),
             Sink::Process { child, .. } => {

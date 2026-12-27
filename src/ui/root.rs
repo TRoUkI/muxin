@@ -459,6 +459,8 @@ pub struct Root {
     /// Terminals attached to agent sessions, kept while the app runs so
     /// switching pages doesn't drop them.
     pub(super) terminals: HashMap<String, Entity<TerminalView>>,
+    /// Files being given to sessions (see session_files.rs).
+    pub(super) giving: HashMap<String, super::session_files::Giving>,
     /// Terminals not on screen, and how much output they had had when they
     /// went out of sight (see `pace_terminals`).
     pub(super) hidden_output: HashMap<String, u64>,
@@ -713,6 +715,7 @@ impl Root {
             show_keys: false,
             keys_soon: None,
             terminals: HashMap::new(),
+            giving: HashMap::new(),
             hidden_output: HashMap::new(),
             peek: None,
             resuming: HashMap::new(),
@@ -845,6 +848,7 @@ impl Root {
         self.announce_notices(&snapshot);
         // Terminals of sessions that ended go away (one without the agent stops with its terminal).
         self.terminals.retain(|id, _| snapshot.sessions.iter().any(|s| &s.id == id));
+        self.stop_giving_ended(&snapshot);
         // A session that ended may have changed git or the GitHub CLI there (the
         // sign-in terminal does): the machine's Git card looks again when shown.
         for s in self.snapshot.sessions.iter().filter(|s| !snapshot.sessions.iter().any(|n| n.id == s.id)) {

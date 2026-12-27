@@ -30,6 +30,7 @@ mod panes;
 mod ports;
 mod desktop;
 mod desktop_keys;
+mod session_files;
 mod sessions;
 mod compose;
 mod services;

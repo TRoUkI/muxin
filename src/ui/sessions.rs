@@ -207,6 +207,10 @@ impl Root {
             TerminalEvent::Peek(other) => this.peek_session(&sid, other, window, cx),
             TerminalEvent::Local(url) => this.open_local(&sid, url.clone(), cx),
             TerminalEvent::File(path) => this.open_file(&sid, path.clone(), window, cx),
+            TerminalEvent::Files(files) => {
+                this.focus_pane(&sid, window, cx);
+                this.give_files(&sid, files.clone(), cx);
+            }
             TerminalEvent::Exited(code) => {
                 // A session without the agent ends with its terminal: a shell that
                 // exits or an agent that quits cleanly closes; a crash stays.
@@ -251,7 +255,8 @@ impl Root {
             let v = view.read(cx);
             let (priority, go) = pace(id, page, &shown, v.received(), v.detachable(), &mut self.hidden_output);
             v.set_priority(priority);
-            if go {
+            // (Not one a file is on its way to: its path is typed there.)
+            if go && !self.giving.get(id).is_some_and(|g| g.copying()) {
                 let_go.push(id.clone());
             }
         }
@@ -1055,6 +1060,7 @@ impl Root {
             .flex_1()
             .min_h(px(0.))
             .children(terminal.map(|t| t.into_any_element()))
+            .children(self.giving_line(&info.id, &theme, cx))
             .when_some(offline.clone().filter(|_| !exited && info.persistent), |d, m| {
                 let disconnected = m.is_disconnected();
                 let title = if disconnected { format!("Disconnected from {}", m.name) } else { m.unreachable.as_ref().map(|u| u.title.clone()).unwrap_or_else(|| format!("Can't reach {}", m.name)) };

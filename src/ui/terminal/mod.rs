@@ -10,6 +10,8 @@ pub(super) mod keys;
 mod paths;
 mod render;
 mod targets;
+#[cfg(target_os = "linux")]
+mod x11_text;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -28,12 +30,13 @@ use alacritty_terminal::vte::ansi::Processor;
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::{
-    App, ClipboardItem, Context, CursorStyle, EventEmitter, actions, FocusHandle, Focusable, KeyBinding, KeyDownEvent, Modifiers,
+    App, ClipboardEntry, ClipboardItem, Context, CursorStyle, EventEmitter, ExternalPaths, ImageFormat, actions, FocusHandle, Focusable, KeyBinding, KeyDownEvent, Modifiers,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent,
     Task, Window, div, prelude::*,
 };
 
 use super::theme::{self as theme_mod, ActiveTheme, Appearance};
+use crate::fleet::session_files::SessionFile;
 use colors::Palette;
 
 /// Font size and line height, from the user's settings (config.toml).
@@ -227,6 +230,8 @@ pub enum TerminalEvent {
     Local(LocalUrl),
     /// A file's name was clicked: its path on the session's machine.
     File(String),
+    /// An image was pasted, or files dropped on it: for the session.
+    Files(Vec<SessionFile>),
 }
 
 /// A session's full id from an id or name in a terminal's text, when it's one Muxin knows.
@@ -653,12 +658,45 @@ impl TerminalView {
         true
     }
 
-    fn paste(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else { return false };
+    /// Types text in without running it, as if pasted. False when the terminal has ended.
+    pub fn type_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         if !self.exited {
-            self.write_input(keys::paste(&text, self.mode()), cx);
+            self.write_input(keys::paste(text, self.mode()), cx);
+        }
+        !self.exited
+    }
+
+    /// Pastes the clipboard's text; an image, when there's no text, goes to the session as a file.
+    fn paste(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(item) = cx.read_from_clipboard() else { return false };
+        #[allow(unused_mut)]
+        let mut text = item.text();
+        #[cfg(target_os = "linux")]
+        if text.is_none() {
+            text = x11_text::clipboard_text();
+        }
+        if let Some(text) = text {
+            self.type_text(&text, cx);
+            return true;
+        }
+        let image = item.into_entries().find_map(|e| match e {
+            ClipboardEntry::Image(i) if !i.bytes.is_empty() => Some(SessionFile::Image { ext: extension(i.format), bytes: Arc::new(i.bytes) }),
+            _ => None,
+        });
+        let Some(image) = image.filter(|_| !self.guest) else { return false };
+        if !self.exited {
+            cx.emit(TerminalEvent::Files(vec![image]));
         }
         true
+    }
+
+    /// Files dropped on it. (A drop of something else can come with none.)
+    fn dropped(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exited || paths.paths().is_empty() {
+            return;
+        }
+        window.focus(&self.focus);
+        cx.emit(TerminalEvent::Files(paths.paths().iter().cloned().map(SessionFile::Path).collect()));
     }
 
     // -----------------------------------------------------------------------
@@ -857,6 +895,7 @@ impl Render for TerminalView {
         let palette = Palette::new(&cx.theme());
         let focused = self.focus.is_focused(window);
         self.look_again();
+        let accent = cx.theme().accent;
         let view = div()
             .id("terminal")
             .key_context(CONTEXT)
@@ -883,8 +922,21 @@ impl Render for TerminalView {
             .on_action(cx.listener(|_, _: &IncreaseFontSize, _, cx| theme_mod::update_terminal(cx, |a| a.terminal_font_size += 1.)))
             .on_action(cx.listener(|_, _: &DecreaseFontSize, _, cx| theme_mod::update_terminal(cx, |a| a.terminal_font_size -= 1.)))
             .on_action(cx.listener(|_, _: &ResetFontSize, _, cx| theme_mod::update_terminal(cx, |a| a.terminal_font_size = theme_mod::TERMINAL_FONT_SIZE)))
+            .when(!self.guest, |d| d.drag_over::<ExternalPaths>(move |st, _, _, _| st.bg(accent.opacity(0.18))).on_drop(cx.listener(Self::dropped)))
             .child(render::grid(cx.entity(), palette, focused, self.cursor_on || !focused, Metrics::current(cx)));
         self.drag_files(view, cx)
+    }
+}
+
+fn extension(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::Webp => "webp",
+        ImageFormat::Gif => "gif",
+        ImageFormat::Svg => "svg",
+        ImageFormat::Bmp => "bmp",
+        ImageFormat::Tiff => "tiff",
     }
 }
 
