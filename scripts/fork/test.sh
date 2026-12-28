@@ -1,6 +1,6 @@
 #!/bin/sh
 # Tests muxin-update and muxin-release, on Linux, in a few seconds:
-#   scripts/fork/test.sh [update | mac | release]
+#   scripts/fork/test.sh [update | mac | release | first]
 # They run against folders instead of GitHub, in a home of their own. Muxin's
 # own packaging and install scripts are the real ones; what's faked is the
 # compiler, ssh, gh and the Mac's tools (so real signing isn't tested here).
@@ -250,6 +250,7 @@ X
 while [ "\$1" = -o ]; do shift 2; done
 [ "\$1" = me@box ] || exit 255
 [ -z "\${FAKE_BOX_AGENT:-}" ] || case \$2 in *package-linux*) echo other > "$t/box/muxin-build/dist/agents/muxen-agent-linux-x86_64" ;; esac
+cd '$t/box' || exit 1
 HOME='$t/box' PATH='$t/boxtools:$real_path' exec sh -c "\$2"
 X
     cp "$t/tools/cargo" "$t/boxtools/cargo"
@@ -351,11 +352,107 @@ X
     ok "release: installs on both, with the same agent"
 }
 
+# The first build and install on a Mac: nothing there but Homebrew, its Muxin and Xcode.
+test_first() {
+    test_release >/dev/null
+    PATH=$t/tools:$t/mac:$real_path
+    v=0.20.4-fork.3 id=ABCDEF0123456789ABCDEF0123456789ABCDEF01
+    rm -rf "$HOME/.config/muxin-fork" "$HOME/.local" "$t/apps/Muxin.app" "$t/box/muxin-build"; : > "$t/did"
+    program=$t/apps/Muxin.app/Contents/MacOS/muxin
+    mkdir -p "$t/prefix/Cellar" "$t/later" "$t/box/llm/forks/muxin" "$t/box/llm/.rust/cargo" "$t/box/llm/.rust/rustup" "$HOME/Library/Keychains"
+    # What's missing at first waits in later/ until brew installs it.
+    mv "$t/tools/rustup" "$t/tools/zig" "$t/tools/cargo-zigbuild" "$t/later/"
+    cat > "$t/later/rustup" <<X
+#!/bin/sh
+case "\$1 \$2" in
+    "show active-toolchain") [ -e "$t/rust" ] ;;
+    "default stable") echo "rust" >> "$t/did"; touch "$t/rust" ;;
+    "target list") cat "$t/targets" 2>/dev/null || : ;;
+    "target add") echo "target \$3" >> "$t/did"; echo "\$3" >> "$t/targets" ;;
+esac
+X
+    printf '#!/bin/sh\necho "rustc 1.100.1 (x)"\n' > "$t/tools/rustc"
+    cat > "$t/mac/brew" <<X
+#!/bin/sh
+case "\$*" in
+    --prefix) echo "$t/prefix" ;;
+    "install --cask "*) echo "brew back" >> "$t/did"; mkdir -p "$t/brews/Caskroom/muxin"; cp -R "$t/official.app" "$t/apps/Muxin.app" ;;
+    install*) [ "\$2" != "\${FAKE_BREW_LACKS:-}" ] || exit 1; echo "brew \$2" >> "$t/did"; mv "$t/later/\$2" "$t/tools/" ;;
+    "uninstall --cask muxin") echo "brew out" >> "$t/did"; rm -r "$t/brews/Caskroom/muxin" "$t/apps/Muxin.app" ;;
+    *) echo "brew: \$*" >&2; exit 1 ;;
+esac
+X
+    # The keychain: empty until something is imported. It lists an identity twice, as macOS does.
+    cat > "$t/tools/security" <<X
+#!/bin/sh
+case \$1 in
+    find-identity) [ ! -e "$t/key" ] || printf '  1) %s "Muxin Fork Signing" (CSSMERR_TP_NOT_TRUSTED)\n     1 identities found\n  1) %s "Muxin Fork Signing"\n' $id $id ;;
+    import) /usr/bin/openssl pkcs12 -in "\$2" -passin "pass:\$6" -nokeys 2>/dev/null | grep -q "Muxin Fork Signing" || exit 1; echo certificate >> "$t/did"; touch "$t/key" ;;
+esac
+X
+    printf '#!/bin/sh\n[ -z "${FAKE_NO_XCODE:-}" ]\n' > "$t/mac/xcrun"; cp "$t/mac/xcrun" "$t/mac/xcodebuild"
+    printf '#!/bin/sh\necho "x x x x"; echo "disk 1 1 ${FAKE_FREE:-99999999} 1"\n' > "$t/mac/df"
+    printf '#!/bin/sh\ncat "%s" 2>/dev/null || :\n' "$t/ps" > "$t/mac/ps"
+    printf '#!/bin/sh\n[ "$1" = -i ] && shift; exec "$@"\n' > "$t/mac/caffeinate"
+    chmod +x "$t"/later/* "$t"/tools/* "$t"/mac/*
+    git -C "$repo" remote add origin me@box:llm/forks/muxin
+    mkdir -p "$t/official.app/Contents/MacOS" "$t/brews/Caskroom/muxin"; fake_muxin "$t/official.app/Contents/MacOS/muxin" 0.20.4
+    cp -R "$t/official.app" "$t/apps/Muxin.app"
+    a=$repo/scripts/fork/mac-build b=$repo/scripts/fork/mac-install
+    before=$(git -C "$repo" rev-parse HEAD); calls=$(wc -l < "$t/gh/calls")
+
+    refuses "do part A first" "$b" $v
+    git -C "$repo" remote set-url origin me@elsewhere:llm/forks/muxin; refuses "can't log in to me@elsewhere" "$a" $v
+    git -C "$repo" remote set-url origin me@box:llm/forks/muxin
+    export FAKE_NO_XCODE=1; refuses "Xcode isn't ready" "$a" $v; unset FAKE_NO_XCODE
+    export FAKE_FREE=1000000; refuses "GB free" "$a" $v; unset FAKE_FREE
+    chmod a-w "$t/prefix/Cellar"; [ -w "$t/prefix/Cellar" ] || refuses "other account" "$a" $v; chmod u+w "$t/prefix/Cellar"
+    is "$(cat "$t/did")" "" "installed before everything was checked"
+    export FAKE_BREW_LACKS=zig; refuses "couldn't install zig" "$a" $v; unset FAKE_BREW_LACKS
+    export FAKE_CODESIGN_FAILS=/try; refuses "didn't let codesign" "$a" $v; unset FAKE_CODESIGN_FAILS
+    is "$(git -C "$repo" rev-parse HEAD)" "$before" "commits before the build"
+    is "$(version)" 0.20.4 "the installed app after part A stopped"
+    ok "first: part A stops with a reason at what's missing"
+
+    # In a terminal of its own, where muxin-release would ask about publishing.
+    script -qec "'$a' $v" /dev/null > "$t/out" 2>&1 || fail "part A: $(tail -5 "$t/out")"
+    grep -q "PART A IS DONE" "$t/out" || fail "part A's last line"
+    ! grep -q "Publish .*\[y/N\]" "$t/out" || fail "part A asked about publishing"
+    is "$(wc -l < "$t/gh/calls")" "$calls" "calls to GitHub"
+    is "$(sort "$t/did" | uniq -d)" "" "installed twice"
+    is "$(grep -c '^target' "$t/did") $(grep -c certificate "$t/did")" "6 1" "targets and certificates"
+    grep -q "BOX_RUST='$t/box/llm/.rust'" "$HOME/.config/muxin-fork/release.conf" || fail "the Linux computer's Rust folder"
+    is "$(version)" 0.20.4 "the installed app after part A"
+    did=$(cat "$t/did"); head=$(git -C "$repo" rev-parse HEAD)
+    works "$a" $v; grep -q "already built" "$t/out" || fail "built again"
+    is "$(cat "$t/did") $(git -C "$repo" rev-parse HEAD)" "$did $head" "a second run"
+    ok "first: part A installs what's missing once, builds, and never publishes"
+
+    echo "other $t/apps/Muxin.app/Contents/MacOS/muxin" > "$t/ps"
+    refuses "Muxin is open in: other" "$b" $v; is "$(version)" 0.20.4 "while Muxin is open"
+    rm "$t/ps"; cp -R "$repo/dist" "$t/dist"
+    echo x >> "$repo/dist/fork/$v/Muxin-$v-macos-arm64.zip"; refuses "changed since they were built" "$b" $v; is "$(version)" 0.20.4 "with a damaged build"
+    rm -r "$repo/dist"; mv "$t/dist" "$repo/dist"
+    # The swap itself fails: the app's folder check is the last thing before it.
+    cp "$t/mac/codesign" "$t/codesign.ok"
+    printf '#!/bin/sh\nexit 1\n' > "$t/mac/codesign"; refuses "Homebrew's is back" "$b" $v; is "$(version)" 0.20.4 "after the swap failed"
+    mv "$t/codesign.ok" "$t/mac/codesign"; chmod +x "$t/mac/codesign"
+    ok "first: part B refuses while Muxin is open, and puts Homebrew's back when it fails"
+
+    echo "me $t/apps/Muxin.app/Contents/MacOS/muxin mcp" > "$t/ps"
+    mv "$t/web" "$t/web.off"; works "$b" $v; mv "$t/web.off" "$t/web"
+    is "$(version)" $v "part B"; [ ! -d "$t/brews/Caskroom/muxin" ] || fail "Homebrew's copy is still there"
+    works "$HOME/.local/bin/muxin-update" --official; is "$(version)" 0.20.4 "back to the official one"
+    ok "first: part B swaps without GitHub, and the way back works"
+    PATH=$real_path
+}
+
 case "${1:-all}" in
     update) test_update ;;
     mac) test_mac ;;
     release) test_release ;;
-    all) test_update; test_mac; test_release ;;
-    *) echo "usage: scripts/fork/test.sh [update | mac | release]" >&2; exit 2 ;;
+    first) test_first ;;
+    all) test_update; test_mac; test_release; test_first ;;
+    *) echo "usage: scripts/fork/test.sh [update | mac | release | first]" >&2; exit 2 ;;
 esac
 echo "$count passed"

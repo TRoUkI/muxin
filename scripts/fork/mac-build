@@ -1,0 +1,99 @@
+#!/bin/sh
+# The fork's build on an Apple silicon Mac, from nothing: checks what's there,
+# installs only what's missing, makes a signing certificate if there is none,
+# and runs muxin-release. It never publishes and never installs Muxin.
+# Safe to run again: it goes on where it stopped.
+#
+#   scripts/fork/mac-build 0.20.7-fork.1
+#
+# The Linux app is built on the computer this folder was cloned from (ssh).
+set -eu
+
+cd "$(dirname "$0")/../.."
+name="Muxin Fork Signing"
+targets="aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu aarch64-pc-windows-gnullvm"
+# On the Linux computer: the folder with its cargo/ and rustup/, seen from the clone.
+box_rust=../../.rust
+
+say() { echo "▸ $*"; }
+die() { printf '\n✗ STOPPED: %s\n  Muxin on this Mac is as it was. Once that is fixed, paste the block again.\n' "$*" >&2; exit 1; }
+version=${1:?usage: scripts/fork/mac-build <version>-fork.<n>}
+
+[ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || die "this needs an Apple silicon Mac"
+command -v brew >/dev/null || PATH="/opt/homebrew/bin:$PATH"
+command -v brew >/dev/null || die "Homebrew isn't here"
+[ -w "$(brew --prefix)/Cellar" ] || die "Homebrew belongs to this Mac's other account. Log in there and start again"
+
+say "checking the Linux computer"
+from=$(git remote get-url origin)
+case $from in *@*:*) box=${from%%:*} folder=${from#*:} ;; *) die "this folder wasn't cloned from the Linux computer over ssh" ;; esac
+ssh -o BatchMode=yes -o ConnectTimeout=10 "$box" true </dev/null || die "can't log in to $box with an ssh key"
+box_rust=$(ssh -o BatchMode=yes "$box" "cd '$folder' && cd '$box_rust' && pwd" </dev/null) || die "no Rust folder beside the clone on $box"
+
+say "checking Xcode"
+xcrun --find metal >/dev/null 2>&1 || xcodebuild -version >/dev/null 2>&1 || die "Xcode isn't ready. Run these two, then start again:
+    sudo xcode-select -s /Applications/Xcode.app
+    sudo xcodebuild -license accept"
+if ! xcrun metal --version >/dev/null 2>&1; then
+    say "getting Xcode's Metal tools"
+    xcodebuild -downloadComponent MetalToolchain || die "Xcode couldn't get its Metal tools"
+    xcrun metal --version >/dev/null 2>&1 || die "Xcode's Metal tools don't start"
+fi
+
+free=$(df -Pk . | awk 'NR == 2 { print int($4 / 1048576) }')
+[ "$free" -ge 25 ] || die "only $free GB free on this Mac: the build needs about 25"
+
+# rustup from Homebrew isn't in the PATH by itself.
+PATH="$(brew --prefix)/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
+export PATH
+for tool in rustup zig cargo-zigbuild; do
+    command -v "$tool" >/dev/null || { say "installing $tool"; brew install "$tool" || die "Homebrew couldn't install $tool"; }
+done
+rustup show active-toolchain >/dev/null 2>&1 || { say "installing Rust"; rustup default stable || die "Rust didn't install"; }
+# The fork is tested with 1.100.
+minor=$(rustc --version | sed -n 's/^rustc 1\.\([0-9]*\)\..*/\1/p')
+[ "${minor:-0}" -ge 100 ] || { say "updating Rust"; rustup update stable && rustup default stable || die "Rust didn't update"; }
+have=$(rustup target list --installed)
+for t in $targets; do
+    echo "$have" | grep -Fxq "$t" || { say "installing Rust for $t"; rustup target add "$t" || die "Rust for $t didn't install"; }
+done
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+identities() { security find-identity -p codesigning | awk -v n="\"$name\"" 'index($0, n) && !seen[$2]++ { print $2 }'; }
+id=$(identities)
+if [ -z "$id" ]; then
+    say "making the signing certificate"
+    printf '%s\n' '[req]' 'distinguished_name=dn' 'x509_extensions=ext' 'prompt=no' '[dn]' "CN=$name" '[ext]' \
+        'basicConstraints=critical,CA:false' 'keyUsage=critical,digitalSignature' 'extendedKeyUsage=critical,codeSigning' > "$work/c.cnf"
+    pass=$(/usr/bin/openssl rand -hex 16)
+    { /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$work/c.cnf" -keyout "$work/k.pem" -out "$work/c.pem" 2>/dev/null &&
+        /usr/bin/openssl pkcs12 -export -inkey "$work/k.pem" -in "$work/c.pem" -name "$name" -passout "pass:$pass" -out "$work/s.p12"; } || die "the certificate couldn't be made"
+    security import "$work/s.p12" -k "$HOME/Library/Keychains/login.keychain-db" -P "$pass" -T /usr/bin/codesign || die "the certificate couldn't be put in the keychain"
+    rm -f "$work/k.pem" "$work/s.p12"
+    id=$(identities)
+fi
+[ "$(echo "$id" | wc -w)" -eq 1 ] || die "the keychain should have exactly one \"$name\" certificate"
+
+# Signs something small now, so macOS asks here and not halfway through the build.
+say "trying the certificate. If macOS asks: type this Mac's password and choose Always Allow"
+cp /usr/bin/true "$work/try"
+codesign --force -s "$id" "$work/try" || die "macOS didn't let codesign use the certificate"
+
+mkdir -p "$HOME/.config/muxin-fork"
+printf "BOX='%s'\nBOX_RUST='%s'\nSIGN_IDENTITY=%s\n" "$box" "$box_rust" "$id" > "$HOME/.config/muxin-fork/release.conf"
+# The version commit gets the fork's own author, not this Mac's.
+git config user.name "$(git log -1 --format=%an)"
+git config user.email "$(git log -1 --format=%ae)"
+
+out=dist/fork/$version
+if [ -f "$out/commit" ] && [ "$(cat "$out/commit")" = "$(git rev-parse HEAD)" ] && (cd "$out" && shasum -a 256 -c SHA256SUMS.txt >/dev/null 2>&1); then
+    say "$version is already built"
+else
+    say "building $version. This takes a while; the Mac stays awake"
+    awake=
+    ! command -v caffeinate >/dev/null || awake="caffeinate -i"
+    # No terminal on its input: then muxin-release doesn't ask about publishing, and doesn't publish.
+    $awake scripts/fork/muxin-release "$version" </dev/null || die "the build failed. The lines above say why"
+fi
+printf '\n✓ PART A IS DONE: Muxin %s is built. Nothing is installed or published yet.\n' "$version"

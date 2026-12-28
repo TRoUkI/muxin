@@ -13,8 +13,10 @@ own, even a newer one. That's why the agents are built once and shipped in both 
 | Script | Where | What it does |
 |---|---|---|
 | `muxin-release` | an Apple silicon Mac | builds the Mac app and the agents, has a Linux computer build the Linux app, publishes after a yes |
+| `mac-build` | an Apple silicon Mac | the first time: installs the tools, makes the certificate, runs `muxin-release`; never publishes |
+| `mac-install` | that Mac | swaps Homebrew's Muxin for what was built, without GitHub |
 | `muxin-update` | every computer | installs the newest release; `--back`, `--check`, `--official` |
-| `test.sh` | Linux | tests both, in seconds |
+| `test.sh` | Linux | tests them all, in seconds |
 
 ## A new upstream release
 On `fork`: `git fetch upstream tag v0.21.0 --no-tags`, `git merge v0.21.0`, then `muxin-release 0.21.0-fork.1`.

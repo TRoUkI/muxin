@@ -1,0 +1,53 @@
+#!/bin/sh
+# Puts what mac-build made in place of Homebrew's Muxin on this Mac. Settings
+# and sessions stay. Refuses while Muxin is open, in any account.
+#
+#   scripts/fork/mac-install 0.20.7-fork.1
+set -eu
+
+cd "$(dirname "$0")/../.."
+apps=${MUXIN_UPDATE_APPS:-/Applications}
+say() { echo "▸ $*"; }
+die() { printf '\n✗ STOPPED: %s\n' "$*" >&2; exit 1; }
+version=${1:?usage: scripts/fork/mac-install <version>-fork.<n>}
+out=dist/fork/$version
+zip=Muxin-$version-macos-arm64.zip
+brew=brew
+command -v brew >/dev/null || brew=/opt/homebrew/bin/brew
+
+[ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || die "this needs an Apple silicon Mac"
+[ -f "$out/commit" ] || die "$version isn't built yet: do part A first"
+# `muxin mcp` is a helper of a running chat, not the app.
+open=$(ps -axo user=,args= | awk -v p="$apps/Muxin.app/Contents/MacOS/" 'index($0, p) && !/ mcp( |$)/ { print $1 }' | sort -u | tr '\n' ' ')
+[ -z "$open" ] || die "Muxin is open in: ${open% }. Quit it there (Cmd+Q), then paste this again. Nothing was changed"
+
+say "checking the build"
+(cd "$out" && shasum -a 256 -c SHA256SUMS.txt >/dev/null 2>&1) || die "the files changed since they were built. Nothing was changed"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+ditto -x -k "$out/$zip" "$work"
+[ "$("$work/Muxin.app/Contents/MacOS/muxin" --version 2>/dev/null | awk 'NR == 1 { print $2 }')" = "$version" ] || die "the new Muxin doesn't start on this Mac. Nothing was changed"
+
+# Where muxin-update looks before it asks GitHub.
+store=${XDG_DATA_HOME:-$HOME/.local/share}/muxin-fork/$version
+mkdir -p "$store" "$HOME/.local/bin"
+cp "$out/$zip" "$out/SHA256SUMS.txt" "$store/"
+cp "$out/muxin-update" "$HOME/.local/bin/muxin-update"
+chmod 755 "$HOME/.local/bin/muxin-update"
+
+had=
+for b in ${MUXIN_UPDATE_BREWS:-/opt/homebrew /usr/local}; do [ ! -d "$b/Caskroom/muxin" ] || had=1; done
+if [ -n "$had" ]; then
+    say "taking out Homebrew's Muxin (settings and sessions stay)"
+    # Never with --zap: that deletes ~/.muxen, with the saved sessions.
+    "$brew" uninstall --cask muxin || die "Homebrew couldn't take its Muxin out"
+fi
+if ! "$HOME/.local/bin/muxin-update" "$version"; then
+    if [ -n "$had" ] && [ ! -d "$apps/Muxin.app" ]; then
+        say "putting Homebrew's Muxin back"
+        "$brew" install --cask lumarylabsllc/tap/muxin || die "there is no Muxin on this Mac now. Run: brew install --cask lumarylabsllc/tap/muxin"
+        die "the new Muxin didn't install. Homebrew's is back"
+    fi
+    die "the new Muxin didn't install. The lines above say why"
+fi
+printf '\n✓ PART B IS DONE: Muxin %s is installed. Now open Muxin and turn off Settings › General › Updates.\n' "$version"
