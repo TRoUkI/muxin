@@ -1,6 +1,8 @@
 pub mod asleep;
 pub mod boxes;
 pub mod build;
+#[cfg(feature = "gui")]
+pub mod chat_files;
 pub mod child;
 pub mod clipboard;
 pub mod code;
@@ -13,6 +15,7 @@ pub mod direct;
 pub mod link;
 #[cfg(test)]
 mod link_e2e;
+pub mod live_view;
 pub mod logs;
 pub mod schedules;
 pub mod services;
@@ -26,6 +29,9 @@ pub mod procs;
 pub mod quiet;
 pub mod remote_desktop;
 pub mod report;
+// Files given to a session in the window.
+#[cfg(feature = "gui")]
+pub mod session_files;
 pub mod sessions;
 #[cfg(test)]
 mod sleep_e2e;

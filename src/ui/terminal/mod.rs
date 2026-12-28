@@ -7,7 +7,11 @@ mod boxdraw;
 mod colors;
 pub(super) mod ime;
 pub(super) mod keys;
+mod paths;
 mod render;
+mod targets;
+#[cfg(target_os = "linux")]
+mod x11_text;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -26,12 +30,13 @@ use alacritty_terminal::vte::ansi::Processor;
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::{
-    App, ClipboardItem, Context, CursorStyle, EventEmitter, actions, FocusHandle, Focusable, KeyBinding, KeyDownEvent, Modifiers,
+    App, ClipboardEntry, ClipboardItem, Context, CursorStyle, EventEmitter, ExternalPaths, ImageFormat, actions, FocusHandle, Focusable, KeyBinding, KeyDownEvent, Modifiers,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent,
     Task, Window, div, prelude::*,
 };
 
 use super::theme::{self as theme_mod, ActiveTheme, Appearance};
+use crate::fleet::session_files::SessionFile;
 use colors::Palette;
 
 /// Font size and line height, from the user's settings (config.toml).
@@ -84,6 +89,8 @@ pub fn font_family(window: &Window) -> gpui::SharedString {
 }
 
 pub use render::{DEFAULT_FONT, monospace_families, set_font};
+pub use paths::{Files, tidy};
+pub use targets::{LocalUrl, openable as web_address};
 
 /// Hands terminal events from the PTY thread to the view.
 #[derive(Clone)]
@@ -219,6 +226,12 @@ pub enum TerminalEvent {
     /// A session id in the text (`beelink/codex-3f9a`) was ⌘-clicked (Ctrl
     /// elsewhere): to peek at it.
     Peek(String),
+    /// A link to a server on its machine was clicked. (Others open by themselves.)
+    Local(LocalUrl),
+    /// A file's name was clicked: its path on the session's machine.
+    File(String),
+    /// An image was pasted, or files dropped on it: for the session.
+    Files(Vec<SessionFile>),
 }
 
 /// A session's full id from an id or name in a terminal's text, when it's one Muxin knows.
@@ -238,6 +251,10 @@ pub struct TerminalView {
     scroll_rest: f32,
     /// The pointer is on a session id with ⌘ held (it's a link then).
     on_link: bool,
+    /// What a click opens (see targets.rs).
+    aim: targets::Aim,
+    /// The files its text can name (`set_files`). None: their names open nothing.
+    files: Option<Arc<dyn Fn() -> Arc<Files> + Send + Sync>>,
     /// Which session ids in its text are links: the full id of a session
     /// Muxin knows by that id or name (`set_sessions`). None: no links.
     sessions: Option<SessionLookup>,
@@ -473,6 +490,8 @@ impl TerminalView {
             pressed: None,
             scroll_rest: 0.,
             on_link: false,
+            aim: Default::default(),
+            files: None,
             sessions: None,
             cursor_on: true,
             typed_at: Instant::now(),
@@ -639,12 +658,45 @@ impl TerminalView {
         true
     }
 
-    fn paste(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else { return false };
+    /// Types text in without running it, as if pasted. False when the terminal has ended.
+    pub fn type_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         if !self.exited {
-            self.write_input(keys::paste(&text, self.mode()), cx);
+            self.write_input(keys::paste(text, self.mode()), cx);
+        }
+        !self.exited
+    }
+
+    /// Pastes the clipboard's text; an image, when there's no text, goes to the session as a file.
+    fn paste(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(item) = cx.read_from_clipboard() else { return false };
+        #[allow(unused_mut)]
+        let mut text = item.text();
+        #[cfg(target_os = "linux")]
+        if text.is_none() {
+            text = x11_text::clipboard_text();
+        }
+        if let Some(text) = text {
+            self.type_text(&text, cx);
+            return true;
+        }
+        let image = item.into_entries().find_map(|e| match e {
+            ClipboardEntry::Image(i) if !i.bytes.is_empty() => Some(SessionFile::Image { ext: extension(i.format), bytes: Arc::new(i.bytes) }),
+            _ => None,
+        });
+        let Some(image) = image.filter(|_| !self.guest) else { return false };
+        if !self.exited {
+            cx.emit(TerminalEvent::Files(vec![image]));
         }
         true
+    }
+
+    /// Files dropped on it. (A drop of something else can come with none.)
+    fn dropped(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exited || paths.paths().is_empty() {
+            return;
+        }
+        window.focus(&self.focus);
+        cx.emit(TerminalEvent::Files(paths.paths().iter().cloned().map(SessionFile::Path).collect()));
     }
 
     // -----------------------------------------------------------------------
@@ -678,6 +730,11 @@ impl TerminalView {
         self.sessions = Some(lookup);
     }
 
+    /// Names of files in its text open them.
+    pub fn set_files(&mut self, files: Arc<dyn Fn() -> Arc<Files> + Send + Sync>) {
+        self.files = Some(files);
+    }
+
     /// The session id under a cell, if there's one Muxin knows (`beelink/codex-3f9a`).
     fn session_at(&self, col: usize, row: usize) -> Option<String> {
         let lookup = self.sessions.as_ref()?;
@@ -704,6 +761,17 @@ impl TerminalView {
             cx.emit(TerminalEvent::Peek(id));
             return;
         }
+        // These select, also on a file's name: it isn't dragged then.
+        if e.modifiers.shift || e.click_count > 1 {
+            self.aim(None, &e.modifiers, cx);
+        }
+        if !self.press_target(button, e, (col, row)) {
+            self.press(button, e, (col, row, right), cx);
+        }
+    }
+
+    /// A press that opens nothing: the program's, or the start of a selection.
+    fn press(&mut self, button: MouseButton, e: &MouseDownEvent, (col, row, right): (usize, usize, bool), cx: &mut Context<Self>) {
         if let Some(mode) = self.reporting(&e.modifiers) {
             let code = match button {
                 MouseButton::Left => 0,
@@ -738,6 +806,13 @@ impl TerminalView {
             self.on_link = on_link;
             cx.notify();
         }
+        // Dragged off a link it was pressed on: what a press does elsewhere, from there.
+        if let Some(down) = self.leave_target((col, row)) {
+            if let Some(cell) = self.cell(down.position) {
+                self.press(MouseButton::Left, &down, cell, cx);
+            }
+        }
+        self.aim(Some((col, row)), &e.modifiers, cx);
         if let (Some((code, last)), Some(mode)) = (self.pressed, self.reporting(&e.modifiers)) {
             if last != (col, row) && mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
                 self.pressed = Some((code, (col, row)));
@@ -757,6 +832,9 @@ impl TerminalView {
     }
 
     fn mouse_up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if e.button == MouseButton::Left && self.release_target(e, cx) {
+            return;
+        }
         if let Some((code, cell)) = self.pressed.take() {
             if let Some(mode) = self.reporting(&e.modifiers) {
                 let cell = self.cell(e.position).map(|(c, r, _)| (c, r)).unwrap_or(cell);
@@ -816,13 +894,15 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::new(&cx.theme());
         let focused = self.focus.is_focused(window);
-        div()
+        self.look_again();
+        let accent = cx.theme().accent;
+        let view = div()
             .id("terminal")
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .size_full()
             .bg(palette.bg)
-            .cursor(if self.on_link { CursorStyle::PointingHand } else { CursorStyle::IBeam })
+            .cursor(if self.on_link || self.aim.on_target() { CursorStyle::PointingHand } else { CursorStyle::IBeam })
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, e, window, cx| this.mouse_down(MouseButton::Left, e, window, cx)))
             .on_mouse_down(MouseButton::Middle, cx.listener(|this, e, window, cx| this.mouse_down(MouseButton::Middle, e, window, cx)))
@@ -832,11 +912,31 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_move(cx.listener(Self::mouse_move))
+            // Does nothing, but with it GPUI always notes that the button was let
+            // go. Without, a press on a file's name that is gone by then would
+            // start dragging the next name pointed at.
+            .on_click(|_, _, _| {})
+            .on_hover(cx.listener(|this, on: &bool, _, cx| if !on { this.aim(None, &Modifiers::default(), cx) }))
+            .when_some(self.aim.tip(), |d, tip| d.tooltip(move |window, cx| super::kit::Tooltip::view(tip.clone(), window, cx)))
             .on_scroll_wheel(cx.listener(Self::scroll))
             .on_action(cx.listener(|_, _: &IncreaseFontSize, _, cx| theme_mod::update_terminal(cx, |a| a.terminal_font_size += 1.)))
             .on_action(cx.listener(|_, _: &DecreaseFontSize, _, cx| theme_mod::update_terminal(cx, |a| a.terminal_font_size -= 1.)))
             .on_action(cx.listener(|_, _: &ResetFontSize, _, cx| theme_mod::update_terminal(cx, |a| a.terminal_font_size = theme_mod::TERMINAL_FONT_SIZE)))
-            .child(render::grid(cx.entity(), palette, focused, self.cursor_on || !focused, Metrics::current(cx)))
+            .when(!self.guest, |d| d.drag_over::<ExternalPaths>(move |st, _, _, _| st.bg(accent.opacity(0.18))).on_drop(cx.listener(Self::dropped)))
+            .child(render::grid(cx.entity(), palette, focused, self.cursor_on || !focused, Metrics::current(cx)));
+        self.drag_files(view, cx)
+    }
+}
+
+fn extension(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::Webp => "webp",
+        ImageFormat::Gif => "gif",
+        ImageFormat::Svg => "svg",
+        ImageFormat::Bmp => "bmp",
+        ImageFormat::Tiff => "tiff",
     }
 }
 

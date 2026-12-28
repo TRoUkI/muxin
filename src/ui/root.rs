@@ -38,6 +38,7 @@ actions!(
         ShowUsage,
         ShowRun,
         ShowSchedules,
+        ShowLiveView,
         GoToMachine1,
         GoToMachine2,
         GoToMachine3,
@@ -211,6 +212,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Run on Machines", ShowRun),
                 MenuItem::action("Schedules", ShowSchedules),
                 MenuItem::action("Activity", ToggleActivity),
+                MenuItem::action("Live View", ShowLiveView),
                 MenuItem::separator(),
                 MenuItem::action("Back", GoBack),
                 MenuItem::action("Forward", GoForward),
@@ -459,6 +461,8 @@ pub struct Root {
     /// Terminals attached to agent sessions, kept while the app runs so
     /// switching pages doesn't drop them.
     pub(super) terminals: HashMap<String, Entity<TerminalView>>,
+    /// Files being given to sessions (see session_files.rs).
+    pub(super) giving: HashMap<String, super::session_files::Giving>,
     /// Terminals not on screen, and how much output they had had when they
     /// went out of sight (see `pace_terminals`).
     pub(super) hidden_output: HashMap<String, u64>,
@@ -491,6 +495,8 @@ pub struct Root {
     /// The terminal's share of a split page, and whether its divider is being dragged.
     pub(super) split_ratio: f32,
     pub(super) split_resizing: bool,
+    /// Each session's files panel, open or not (see file_panel.rs).
+    pub(super) file_panels: HashMap<String, Entity<super::file_panel::FilePanel>>,
     /// How git is set up on each machine (the machine page's Git card), and fixes in flight.
     pub(super) machine_git: std::collections::HashMap<String, super::github::Load<crate::api::GitSetupOut>>,
     pub(super) git_fixing: std::collections::HashSet<String>,
@@ -711,6 +717,7 @@ impl Root {
             show_keys: false,
             keys_soon: None,
             terminals: HashMap::new(),
+            giving: HashMap::new(),
             hidden_output: HashMap::new(),
             peek: None,
             resuming: HashMap::new(),
@@ -725,6 +732,7 @@ impl Root {
             zoomed: None,
             split_ratio: cx.global::<super::theme::Appearance>().split_ratio.clamp(0.2, 0.8),
             split_resizing: false,
+            file_panels: HashMap::new(),
             machine_git: Default::default(),
             git_fixing: Default::default(),
             #[cfg(feature = "recipes")]
@@ -842,6 +850,7 @@ impl Root {
         self.announce_notices(&snapshot);
         // Terminals of sessions that ended go away (one without the agent stops with its terminal).
         self.terminals.retain(|id, _| snapshot.sessions.iter().any(|s| &s.id == id));
+        self.stop_giving_ended(&snapshot);
         // A session that ended may have changed git or the GitHub CLI there (the
         // sign-in terminal does): the machine's Git card looks again when shown.
         for s in self.snapshot.sessions.iter().filter(|s| !snapshot.sessions.iter().any(|n| n.id == s.id)) {
@@ -881,6 +890,7 @@ impl Root {
             super::theme::remember(cx, |a| a.favorite_machines.retain(|f| ids.contains(f)));
         }
         self.snapshot = snapshot;
+        self.follow_files(cx);
         cx.notify();
     }
 
@@ -1401,6 +1411,11 @@ impl Root {
                     }
                 });
                 self.track(task);
+            }
+            // A session with its files beside the terminal.
+            "files" => {
+                self.navigate(Route::Session(arg.into()), window, cx);
+                self.toggle_files(arg, window, cx);
             }
             // A session with its machine's desktop beside the terminal.
             "split" => {
@@ -4256,6 +4271,7 @@ impl Root {
                 self.split.remove(&key);
             }
             None => {
+                self.close_files(session_id, cx);
                 self.split.insert(session_id.to_string());
             }
         }
@@ -4394,6 +4410,7 @@ impl Render for Root {
             .on_action(cx.listener(|this, _: &ShowGithub, window, cx| this.navigate(Route::Github, window, cx)))
             .on_action(cx.listener(|this, _: &ShowUsage, window, cx| this.navigate(Route::Usage, window, cx)))
             .on_action(cx.listener(|this, _: &ShowRun, window, cx| this.navigate(Route::Run, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowLiveView, _, cx| super::live_view::open(this.engine.clone(), cx)))
             .on_action(cx.listener(|this, _: &ShowSchedules, window, cx| this.navigate(Route::Schedules, window, cx)))
             .on_action(cx.listener(|this, _: &GoToMachine1, window, cx| this.go_to_machine(1, window, cx)))
             .on_action(cx.listener(|this, _: &GoToMachine2, window, cx| this.go_to_machine(2, window, cx)))

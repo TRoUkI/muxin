@@ -143,7 +143,7 @@ fn summary(times: &mut [Duration]) -> String {
 
 /// One runtime for all of them: the app's endpoints for direct connections
 /// are made once a process, on the runtime that first uses them.
-fn runtime() -> &'static tokio::runtime::Runtime {
+pub(super) fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
     RUNTIME.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().expect("a runtime"))
 }
@@ -283,8 +283,8 @@ async fn counted_link(agent: SocketAddr) -> Counted {
 }
 
 /// A test agent listening in a home of its own.
-struct TestAgent {
-    home: std::path::PathBuf,
+pub(super) struct TestAgent {
+    pub(super) home: std::path::PathBuf,
     id: String,
     paired: direct::Paired,
     listener: std::process::Child,
@@ -306,7 +306,7 @@ impl TestAgent {
 
     /// Starts `MUXIN_TEST_AGENT` and links to it directly, through a slow
     /// link (bytes a second, delay each way, queue) when asked.
-    async fn start(tag: &str, slow: Option<(f64, Duration, Duration)>) -> (TestAgent, Arc<Link>) {
+    pub(super) async fn start(tag: &str, slow: Option<(f64, Duration, Duration)>) -> (TestAgent, Arc<Link>) {
         Self::start_with(tag, slow, &[]).await
     }
 
@@ -358,7 +358,7 @@ impl TestAgent {
     }
 
     /// Stops it and everything it started, and removes its home.
-    async fn stop(mut self, l: &Link) {
+    pub(super) async fn stop(mut self, l: &Link) {
         for s in l.request(json!({ "op": "list" }), Duration::from_secs(5)).await.ok().and_then(|r| r["sessions"].as_array().cloned()).unwrap_or_default() {
             let _ = l.request(json!({ "op": "stop", "name": s["name"] }), Duration::from_secs(10)).await;
         }
@@ -474,6 +474,40 @@ fn lanes_work_with_any_agent() {
         assert!(tokio::time::timeout(Duration::from_secs(5), frames.recv()).await.is_ok_and(|f| f.is_none()));
         assert_eq!(l.request(json!({ "op": "ping" }), Duration::from_secs(5)).await.unwrap()["ok"], true);
         assert!(lanes[0].0.alive() && lanes[0].0.is_lane() && !l.is_lane());
+        machine.stop(&l).await;
+    });
+}
+
+/// A file given to a session lands in its folder, whole and private, and goes
+/// when the session does; one that's stopped leaves the link working.
+#[cfg(feature = "gui")]
+#[test]
+#[ignore]
+fn a_session_takes_files_and_they_go_with_it() {
+    use super::session_files::{SessionFile, copy_over};
+    runtime().block_on(async {
+        let (machine, l) = TestAgent::start("give", None).await;
+        start_session(&l, &machine.home, "taker", "exec cat").await;
+        let bytes: Vec<u8> = (0..3_000_001u32).map(|i| (i * 7 % 251) as u8).collect();
+        let image = SessionFile::Image { ext: "png", bytes: Arc::new(bytes.clone()) };
+        let first = copy_over(l.clone(), "taker", image.clone(), false).await.unwrap();
+        let folder = machine.home.join(".muxen/sessions/taker/files");
+        assert!(std::path::Path::new(&first).starts_with(&folder), "{first}");
+        assert!(std::fs::read(&first).unwrap() == bytes, "it arrives whole");
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&first).unwrap().permissions()) & 0o077, 0);
+        // Another of the same name is a file of its own; an empty one is fine too.
+        let from = machine.home.join("my notes.txt");
+        std::fs::write(&from, b"").unwrap();
+        let second = copy_over(l.clone(), "taker", SessionFile::Path(from.clone()), false).await.unwrap();
+        let third = copy_over(l.clone(), "taker", SessionFile::Path(from), false).await.unwrap();
+        assert!(second.ends_with("-my-notes.txt") && second != third, "{second} {third}");
+        assert_eq!(std::fs::read(&third).unwrap(), b"");
+        assert_eq!(copy_over(l.clone(), "taker", image, true).await, Err("Stopped.".to_string()));
+        assert_eq!(l.request(json!({ "op": "ping" }), Duration::from_secs(5)).await.unwrap()["ok"], true);
+        let r = l.request(json!({ "op": "stop", "name": "taker" }), Duration::from_secs(10)).await.unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(!folder.exists(), "deleted with the session");
         machine.stop(&l).await;
     });
 }

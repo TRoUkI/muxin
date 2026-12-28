@@ -48,6 +48,8 @@ async-trait = "0.1"
 bytes = "1"
 # Pairing an iPad (src/share/pair.rs): the link as a QR code, in the terminal and the app.
 qrcode = { version = "0.14", default-features = false }
+# Reads the Markdown of the files panel (src/ui/markdown.rs).
+pulldown-cmark = { version = "0.13.6", default-features = false, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Already part of GPUI's dependency tree; used to set the Dock icon when running
@@ -102,6 +104,11 @@ flate2 = "1"
 russh = { version = "=0.65.4", default-features = false, features = ["ring", "rsa"] }
 russh-sftp = "=3.0.1"
 
+# Already in GPUI's tree: what reads the text an input method types on X11
+# (tested in src/ui/terminal/ime.rs).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+xim-ctext = "0.3"
+
 # The icon and name in the Windows executable (build.rs).
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
@@ -123,9 +130,15 @@ default = ["gui", "recipes"]
 # The native window. Build with `--no-default-features --features recipes` for a
 # headless CLI + MCP server that needs no GUI libraries (Linux servers, CI,
 # agent boxes).
-gui = ["dep:gpui", "dep:unicode-segmentation", "dep:cocoa", "dep:objc", "dep:block", "dep:raw-window-handle", "dep:alacritty_terminal", "dep:image", "dep:smallvec", "dep:ksni", "dep:zbus", "dep:windows", "dep:tray-icon", "dep:resvg", "dep:x11rb", "dep:wayland-client", "dep:wayland-backend", "dep:wayland-protocols"]
+gui = ["dep:gpui", "dep:unicode-segmentation", "dep:cocoa", "dep:objc", "dep:block", "dep:raw-window-handle", "dep:alacritty_terminal", "dep:image", "dep:smallvec", "dep:pulldown-cmark", "dep:ksni", "dep:zbus", "dep:windows", "dep:tray-icon", "dep:resvg", "dep:x11rb", "dep:wayland-client", "dep:wayland-backend", "dep:wayland-protocols"]
 # Recipes (src/recipe): components a machine can have, checking which it has, installing what's missing and updating what's behind. A feature of its own so a build can leave them out; the code outside src/recipe that's theirs is marked with it.
 recipes = []
+
+# GPUI's X11 client reads what an input method types with xim-ctext, and
+# panics on what that can't read: Cyrillic, é. Zed's copy reads them; it was
+# never released under this name. Goes away with GPUI 0.3, which has its own.
+[patch.crates-io]
+xim-ctext = { git = "https://github.com/zed-industries/xim-rs", rev = "16f35a2c881b815a2b6cdfd6687988e84f8447d8" }
 
 [profile.release]
 lto = "thin"

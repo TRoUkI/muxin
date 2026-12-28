@@ -97,6 +97,7 @@ pub(super) fn grid(view: Entity<TerminalView>, palette: Palette, focused: bool, 
         move |bounds, window, cx| {
             let view = entity.read(cx);
             let mut frame = prepaint(&view.shared, &palette, focused, cursor && view.ime.text.is_empty(), metrics, bounds, window);
+            underline(&mut frame, &view.shared, view.aim.spans(), palette.fg);
             if focused && !view.ime.text.is_empty() {
                 frame.preedit = Some(input_layout(&view.shared, &view.ime, metrics, window, cx));
             }
@@ -110,6 +111,15 @@ pub(super) fn grid(view: Entity<TerminalView>, palette: Palette, focused: bool, 
             paint(frame, window, cx);
         },
     ).size_full()
+}
+
+/// A line under what a click opens.
+fn underline(frame: &mut Frame, shared: &Shared, spans: &[(usize, Range<usize>)], color: Hsla) {
+    let g = *shared.geometry.lock().unwrap();
+    for (row, cols) in spans.iter().filter(|(row, _)| *row < g.rows) {
+        let at = g.origin + point(px(cols.start as f32 * g.cell_w), px((row + 1) as f32 * g.line_h - 2.));
+        frame.rects.push((Bounds::new(at, size(px(cols.len() as f32 * g.cell_w), px(1.))), color));
+    }
 }
 
 /// A local preedit overlay, also used to position the native candidate window.

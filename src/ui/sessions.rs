@@ -106,7 +106,7 @@ impl Root {
         let viewport = window.viewport_size();
         let sidebar = if self.sidebar_hidden { 0. } else { self.sidebar_width };
         let mut width = f32::from(viewport.width) - sidebar;
-        if self.page_split(id).is_some() {
+        if self.page_split(id).is_some() || self.files_beside(id, cx).is_some() {
             width *= self.split_ratio;
         }
         let height = f32::from(viewport.height) - CHROME_HEIGHT;
@@ -194,12 +194,23 @@ impl Root {
         // Session ids in it are links: ⌘-click one to peek at it.
         let engine = self.engine.clone();
         view.update(cx, |v, _| v.set_sessions(Arc::new(move |word| known_session(&engine.current(), word))));
+        // Names of files are too: they open in the files panel.
+        if let Some(panel) = self.file_panel(id, cx) {
+            let names = panel.read(cx).names();
+            view.update(cx, |v, _| v.set_files(names));
+        }
         // When the attach ends (detached, the session ended, the network dropped), re-read the machine.
         let machine = id.split('/').next().unwrap_or_default().to_string();
         let sid = id.to_string();
         let shell = self.snapshot.sessions.iter().find(|s| s.id == id).is_some_and(|s| s.agent == "shell");
         self._subscriptions.push(cx.subscribe_in(&view, window, move |this, _, event: &TerminalEvent, window, cx| match event {
             TerminalEvent::Peek(other) => this.peek_session(&sid, other, window, cx),
+            TerminalEvent::Local(url) => this.open_local(&sid, url.clone(), cx),
+            TerminalEvent::File(path) => this.open_file(&sid, path.clone(), window, cx),
+            TerminalEvent::Files(files) => {
+                this.focus_pane(&sid, window, cx);
+                this.give_files(&sid, files.clone(), cx);
+            }
             TerminalEvent::Exited(code) => {
                 // A session without the agent ends with its terminal: a shell that
                 // exits or an agent that quits cleanly closes; a crash stays.
@@ -244,7 +255,8 @@ impl Root {
             let v = view.read(cx);
             let (priority, go) = pace(id, page, &shown, v.received(), v.detachable(), &mut self.hidden_output);
             v.set_priority(priority);
-            if go {
+            // (Not one a file is on its way to: its path is typed there.)
+            if go && !self.giving.get(id).is_some_and(|g| g.copying()) {
                 let_go.push(id.clone());
             }
         }
@@ -898,6 +910,8 @@ impl Root {
                         .on_click(cx.listener(move |this, _, window, cx| this.restart_session(&sid, window, cx))),
                 )
             })
+            // The files its agent writes, beside the terminal.
+            .children(self.files_button(&info.id, narrow, cx))
             // The machine's desktop beside the terminal, to check what the agent did.
             .when(desktop_capable, |d| {
                 let sid = info.id.clone();
@@ -943,7 +957,7 @@ impl Root {
             Some(layout) => self.render_panes(&layout, id, window, cx),
             None => self.session_body(&info, window, cx).into_any_element(),
         };
-        let body = div().relative().flex_1().min_w(px(0.)).min_h(px(0.)).flex().child(body).children(self.render_peek(&theme, id, cx));
+        let body = div().relative().flex_1().min_w(px(0.)).min_h(px(0.)).flex().child(body).children(self.render_peek(&theme, id, cx)).children(self.drop_zone(id, false, cx));
         let panel = self.split_desktop(&info.id).map(|view| {
             let (pop, close) = (machine_id.clone(), info.id.clone());
             let to_sidebar = info.id.clone();
@@ -970,9 +984,10 @@ impl Root {
                 .child(super::desktop::toolbar(&view, extra, cx))
                 .child(div().flex_1().min_h(px(0.)).child(view))
         });
+        let panel = panel.or_else(|| self.files_side(&info.id, cx));
         let body = match panel {
             Some(panel) => {
-                // Terminal | divider (drag to resize, double-click for half and half) | desktop
+                // Terminal | divider (drag to resize, double-click for half and half) | desktop or files
                 let resizing = self.split_resizing;
                 let hover = theme.border;
                 let divider = div()
@@ -1045,6 +1060,7 @@ impl Root {
             .flex_1()
             .min_h(px(0.))
             .children(terminal.map(|t| t.into_any_element()))
+            .children(self.giving_line(&info.id, &theme, cx))
             .when_some(offline.clone().filter(|_| !exited && info.persistent), |d, m| {
                 let disconnected = m.is_disconnected();
                 let title = if disconnected { format!("Disconnected from {}", m.name) } else { m.unreachable.as_ref().map(|u| u.title.clone()).unwrap_or_else(|| format!("Can't reach {}", m.name)) };
@@ -2436,6 +2452,9 @@ fn demo_screen(agent: &str) -> Vec<u8> {
             format!("{green}⏺{reset} Update({bold}src/cart/applyCoupon.ts{reset})"),
             format!("  {dim}⎿  Updated with 3 additions and 2 removals{reset}"),
             String::new(),
+            format!("{green}⏺{reset} Write({bold}docs/coupons.md{reset})"),
+            format!("  {dim}⎿  Wrote 32 lines{reset}"),
+            String::new(),
             format!("{green}⏺{reset} Bash(npm test -- e2e/checkout.spec.ts)"),
             format!("  {dim}⎿{reset}  {green}✓{reset} 12 passed {dim}(4.1s){reset}"),
             String::new(),
@@ -2465,7 +2484,9 @@ fn demo_screen(agent: &str) -> Vec<u8> {
             format!("{green}ci@forge{reset} {bold}~/code/checkout{reset} % git status --short"),
             format!(" M src/cart/applyCoupon.ts"),
             format!(" M e2e/checkout.spec.ts"),
-            format!("{green}ci@forge{reset} {bold}~/code/checkout{reset} % "),
+            format!("{green}ci@forge{reset} {bold}~/code/checkout{reset} % npm run dev"),
+            "  Local:  http://localhost:5173/".into(),
+            "  Docs:   https://muxin.dev/docs".into(),
         ],
         _ => vec![
             format!("{green}ci@beacon{reset}:{bold}~/api{reset}$ opencode"),
